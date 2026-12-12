@@ -6,11 +6,27 @@ went in. You don't need anything installed beforehand.
 
 ## Running it
 
-If you don't have Ubuntu yet, install it from PowerShell:
+### Windows side (once per machine)
+
+If you don't have Ubuntu yet, install it from PowerShell as admin, then restart:
 
 ```powershell
-wsl --install -d Ubuntu
+wsl --install -d Ubuntu --web-download
 ```
+
+Get a Nerd Font, otherwise the prompt and the `ls` icons show up as boxes:
+
+```powershell
+winget install --id DEVCOM.JetBrainsMonoNerdFont -e
+```
+
+Then in Windows Terminal go to Settings > Ubuntu > Appearance > Font face and
+pick JetBrainsMono Nerd Font. Any Nerd Font works.
+
+Optional: VS Code with the WSL extension, so `code .` inside Ubuntu opens VS
+Code connected to Linux.
+
+### Ubuntu side
 
 Open Ubuntu, create your user, then go to this folder and run:
 
@@ -41,6 +57,12 @@ shell. Then check everything:
 ```bash
 bash verify.sh          # quick, read-only, no sudo
 bash verify.sh --full   # also runs docker hello-world
+```
+
+To try a local Kubernetes cluster:
+
+```bash
+minikube start && k9s   # :q quits k9s, minikube stop when you're done
 ```
 
 You can run `provision.sh` again any time. Anything already installed gets
@@ -89,6 +111,17 @@ It won't replace an existing SSH key or a `github.com` entry in your ssh config.
 
 Aliases worth knowing: `ls`/`ll`/`la`/`lt` use eza, `cat` is bat, `lg` is
 lazygit, `k` is kubectl, `open` opens a file or URL in Windows.
+
+## Tips
+
+- Keep repos in `~/code`, not under `/mnt/c`. The Windows side is a lot slower
+  from WSL.
+- `z <part of a name>` jumps to a folder you've been in before.
+- Ctrl+R searches history with fzf, Ctrl+T finds files.
+- To change the prompt, edit `~/.config/ohmyposh/theme.omp.json` or swap in any
+  theme from https://ohmyposh.dev/docs/themes.
+- minikube wants about 2 CPUs and 2 GB of RAM. If WSL runs out of memory, set
+  limits in `C:\Users\<you>\.wslconfig`.
 
 ## Changing what gets installed
 
