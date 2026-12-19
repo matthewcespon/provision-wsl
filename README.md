@@ -1,8 +1,8 @@
 # provision-wsl
 
-Scripts I use to set up a new Ubuntu install on WSL for development. Run
-`provision.sh` on a fresh install, then `verify.sh` to check that everything
-went in. You don't need anything installed beforehand.
+A script I use to set up a new Ubuntu install on WSL for development. Run
+`provision.sh` on a fresh install, then `provision.sh --check` to see that
+everything went in. You don't need anything installed beforehand.
 
 ## Running it
 
@@ -55,9 +55,10 @@ That turns on systemd (Docker needs it), the docker group, and zsh as your
 shell. Then check everything:
 
 ```bash
-bash verify.sh          # quick, read-only, no sudo
-bash verify.sh --full   # also runs docker hello-world
+bash provision.sh --check   # read-only, no sudo
 ```
+
+Each line is PASS, WARN or FAIL with a hint on how to fix it.
 
 To try a local Kubernetes cluster:
 
@@ -89,7 +90,7 @@ direnv, lazygit
 | GitHub CLI (gh) | from GitHub's apt repo (Ubuntu's is out of date) |
 | Claude Code | |
 
-Go, kubectl, k9s, minikube and the lazygit fallback are checked against their
+Go, kubectl, k9s and minikube are checked against their
 published sha256 before installing.
 
 ## What it changes
@@ -125,34 +126,48 @@ lazygit, `k` is kubectl, `open` opens a file or URL in Windows.
 
 ## Changing what gets installed
 
-Everything lives in `config.sh`: the Python version, where your code folder
-and SSH key go, the apt package list, and switches for the bigger pieces:
+Everything is in `config.sh`. The main setting is the tool list, one group
+per line. To skip a group, put a `#` in front of its line. Here, no
+Kubernetes tools at all:
 
 ```bash
-INSTALL_PYTHON=1
-INSTALL_NODE=1
-INSTALL_GO=1
-INSTALL_DOCKER=1
-INSTALL_K8S=1
-INSTALL_GH=1
-INSTALL_CLAUDE_CODE=1
+TOOLS=(
+  ohmyposh   # prompt theme
+  python     # uv + Python
+  node       # fnm, Node LTS, pnpm
+  go         # latest, in /usr/local/go
+  docker     # Docker Engine + compose
+# k8s        # kubectl, k9s, minikube
+  gh         # GitHub CLI
+  claude     # Claude Code
+)
 ```
 
-Set one to `0` to skip it. `verify.sh` reads the same file, so it won't fail
-on things you turned off.
+`--check` skips it too, so it won't fail on things you left out. A typo stops
+the script and lists the valid names. An empty list, `TOOLS=()`, installs
+only the base system: apt packages, shell, git and SSH setup.
+
+The rest of `config.sh` is the apt package list, the Python version, where
+your code folder and SSH key go, and your git name and email. Fill those last
+two in and the script stops asking for them.
 
 For changes on one machine only, create `config.local.sh` next to it. It's
 loaded after `config.sh`, so anything you set there wins:
 
 ```bash
 # config.local.sh
-INSTALL_K8S=0
-PYTHON_VERSION="3.13"
+TOOLS=(ohmyposh python node gh)
+GIT_NAME="Your Name"
+GIT_EMAIL="you@example.com"
 ```
 
 ## Files
 
-- `provision.sh`: does the setup
-- `verify.sh`: checks the setup
-- `config.sh`: settings both of them read
-- `lib.sh`: shared helpers (PATH, colors, a few checks)
+- `provision.sh`: does the setup, and checks it with `--check`
+- `config.sh`: what to install
+
+## Upgrading from v1
+
+`verify.sh` and `lib.sh` are gone: use `provision.sh --check`. In your
+`config.local.sh`, replace the `INSTALL_*` switches with a `TOOLS` list, and
+rename `APT_PACKAGES` to `APT`.

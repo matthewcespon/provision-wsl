@@ -1,25 +1,122 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2088  # ~ in messages is just text
-# Sets up a fresh Ubuntu on WSL for dev work.
-#   bash provision.sh
+# Sets up a fresh Ubuntu on WSL for dev work, or checks an existing setup.
+#
+#   bash provision.sh           install or update everything
+#   bash provision.sh --check   check the setup, change nothing
+#
+# What gets installed is set in config.sh. Safe to rerun.
 
-set -Eeuo pipefail
+set -uo pipefail
 
-# shellcheck source=lib.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+USER="${USER:-$(id -un)}"   # unset in some containers
 
-info()  { printf '%s==>%s %s\n' "$C_BLUE" "$C_OFF" "$*"; }
-ok()    { printf '%s  ok%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
-note()  { printf '%s  ..%s %s\n' "$C_DIM" "$C_OFF" "$*"; }
-warn()  { printf '%s  !!%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
+case "${1:-}" in
+  "")        MODE=install ;;
+  --check)   MODE=check ;;
+  -h|--help) echo "usage: bash provision.sh [--check]"; exit 0 ;;
+  *)         echo "unknown option: $1 (usage: bash provision.sh [--check])" >&2; exit 2 ;;
+esac
 
+# --- config ---
+# shellcheck source=config.sh
+. "$DIR/config.sh"
+if [[ -f "$DIR/config.local.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$DIR/config.local.sh"
+fi
+
+# Every tool this script knows, in install order. config.sh picks from these.
+ALL_TOOLS=(ohmyposh python node go docker k8s gh claude)
+declare -A TITLE=(
+  [ohmyposh]="oh-my-posh" [python]="Python (uv)" [node]="Node (fnm + pnpm)" [go]="Go"
+  [docker]="Docker" [k8s]="Kubernetes (kubectl, k9s, minikube)" [gh]="GitHub CLI" [claude]="Claude Code"
+)
+if ! declare -p TOOLS >/dev/null 2>&1; then
+  echo "config.sh: TOOLS is missing. To skip a tool, put a # in front of its line inside the list." >&2
+  echo "  e.g. TOOLS=(${ALL_TOOLS[*]})" >&2
+  exit 1
+fi
+for t in "${TOOLS[@]}"; do
+  if [[ -z "${TITLE[$t]:-}" ]]; then
+    echo "config.sh: unknown tool '$t' (known: ${ALL_TOOLS[*]})" >&2
+    exit 1
+  fi
+done
+has_tool() { [[ " ${TOOLS[*]} " == *" $1 "* ]]; }
+
+# --- output ---
+if [[ -t 1 ]]; then
+  C_BLUE=$'\e[34m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_RED=$'\e[31m'
+  C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'; C_OFF=$'\e[0m'
+else
+  C_BLUE=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""; C_BOLD=""; C_OFF=""
+fi
+
+have()    { command -v "$1" >/dev/null 2>&1; }
+info()    { printf '%s==>%s %s\n' "$C_BLUE" "$C_OFF" "$*"; }
+ok()      { printf '%s  ok%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+note()    { printf '%s  ..%s %s\n' "$C_DIM" "$C_OFF" "$*"; }
+warn()    { printf '%s  !!%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
+heading() { printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_OFF"; }
+
+# --check results: report PASS|WARN|FAIL label [detail]
+PASSES=0; WARNS=0; FAILS=0
+report() {
+  local color
+  case "$1" in
+    PASS) color=$C_GREEN;  PASSES=$((PASSES+1)) ;;
+    WARN) color=$C_YELLOW; WARNS=$((WARNS+1)) ;;
+    FAIL) color=$C_RED;    FAILS=$((FAILS+1)) ;;
+  esac
+  printf '  %s%s%s  %-24s %s\n' "$color" "$1" "$C_OFF" "$2" "${3:-}"
+}
+
+# First version-looking number in a command's output.
+version_of() {
+  local out
+  out="$("$@" 2>&1)" || true
+  grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' <<<"$out" | sed -n 1p
+}
+
+# check_cmd "label" command [version args...]
+check_cmd() {
+  local label="$1" cmd="$2"; shift 2
+  if have "$cmd"; then report PASS "$label" "$(version_of "$cmd" "${@:---version}")"
+  else report FAIL "$label" "'$cmd' not found on PATH"
+  fi
+}
+
+# --- PATH and state ---
+# Where the tools end up. The shell step writes the same list to ~/.zshenv.
+PATH_DIRS=("$HOME/.local/bin" "$HOME/.local/share/fnm" /usr/local/go/bin "$HOME/go/bin")
+PATH="$(IFS=:; echo "${PATH_DIRS[*]}"):$PATH"
+export PATH
+
+MANAGED_START="# >>> provision.sh managed block >>>"
+MANAGED_END="# <<< provision.sh managed block <<<"
+
+# (reads /proc because minimal images don't ship ps)
+systemd_running()     { [[ "$(cat /proc/1/comm 2>/dev/null)" == "systemd" ]]; }
+login_shell()         { getent passwd "$USER" | cut -d: -f7; }
+docker_group_active() { [[ " $(id -nG) " == *" docker "* ]]; }   # this session
+docker_group_listed() { grep -qw docker <<<"$(id -nG "$USER")"; }   # /etc/group, needs a new login
+
+# /home/you/x -> ~/x
+tilde() { printf '%s' "${1/#$HOME/\~}"; }
+
+# ssh -T exits 1 even when it works, so check the message instead.
+github_ssh_ok() { local out; out="$(ssh -T "$@" git@github.com 2>&1 || true)"; [[ "$out" == *"successfully authenticated"* ]]; }
+
+# --- install helpers ---
 FAILED_STEPS=()
-NEEDS_RESTART=0
 
 # Each step runs in a subshell so one failure doesn't stop the rest.
 run_step() {
   local name="$1"; shift
-  printf '\n%s%s%s\n' "$C_BOLD" "$name" "$C_OFF"
+  heading "$name"
+  # not `( ... ) || rc=$?`: bash ignores set -e inside anything on the left of ||
   set +e
   ( set -Eeuo pipefail; "$@" )
   local rc=$?
@@ -30,29 +127,17 @@ run_step() {
   fi
 }
 
-# Same, but skipped when the config flag is 0.
-run_step_if() {
-  local flag="$1" name="$2"
-  if (( flag )); then
-    shift; run_step "$@"
-  else
-    printf '\n%s%s%s\n' "$C_BOLD" "$name" "$C_OFF"
-    note "skipped (turned off in config.sh)"
-  fi
-}
-
 # Replace our marked block in a file. Everything outside the markers is left alone.
 write_block() {
-  local file="$1" content="$2"
+  local file="$1" content="$2" tmp
   touch "$file"
-  local tmp; tmp="$(mktemp)"
+  tmp="$(mktemp)"
   awk -v s="$MANAGED_START" -v e="$MANAGED_END" '
     $0 == s { skip = 1; next }
     $0 == e { skip = 0; next }
     !skip { print }
   ' "$file" > "$tmp"
-  # trim trailing blank lines
-  sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$tmp"
+  sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$tmp"   # trim trailing blank lines
   { cat "$tmp"; [[ -s "$tmp" ]] && echo; echo "$MANAGED_START"; printf '%s\n' "$content"; echo "$MANAGED_END"; } > "$file"
   rm -f "$tmp"
 }
@@ -67,8 +152,7 @@ fetch_verified() {
 
 # Like curl | bash, but never runs a half-downloaded script.
 run_installer() {
-  local url="$1"; shift
-  local tmp rc=0
+  local url="$1" tmp rc=0; shift
   tmp="$(mktemp)"
   curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp" || { rm -f "$tmp"; return 1; }
   bash "$tmp" "$@" || rc=$?
@@ -77,84 +161,11 @@ run_installer() {
 }
 
 # gh_latest_tag derailed/k9s -> v0.50.1
-gh_latest_tag() {
-  curl -fsSL "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name
-}
+gh_latest_tag() { curl -fsSL "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name; }
 
-# --- preflight ---
-if (( EUID == 0 )); then
-  echo "Run this as your normal user, not root (it uses sudo where needed)." >&2
-  exit 1
-fi
-if ! grep -qi microsoft /proc/version 2>/dev/null; then
-  warn "This does not look like WSL. Continuing anyway."
-fi
-
-ARCH="$(dpkg --print-architecture)"   # amd64 or arm64
-case "$ARCH" in
-  amd64) ARCH_ALT="x86_64" ;;
-  arm64) ARCH_ALT="arm64" ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
-esac
-# shellcheck disable=SC1091
-. /etc/os-release
-export DEBIAN_FRONTEND=noninteractive
-
-mkdir -p "$HOME/.local/bin"
-
-# --- questions ---
-printf '%sWSL provisioning for %s (%s, %s)%s\n\n' "$C_BOLD" "$USER" "$PRETTY_NAME" "$ARCH" "$C_OFF"
-
-info "sudo password (asked once, kept alive while the script runs)"
-sudo -v
-( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) 2>/dev/null &
-SUDO_KEEPALIVE_PID=$!
-trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
-
-ask() {  # ask "Prompt" "default" -> echoes the answer
-  local prompt="$1" def="${2:-}" ans
-  if [[ -n "$def" ]]; then read -rp "$prompt [$def]: " ans; else read -rp "$prompt: " ans; fi
-  echo "${ans:-$def}"
-}
-ask_yes() {  # ask_yes "Prompt" "Y|N"
-  local prompt="$1" def="${2:-Y}" ans
-  read -rp "$prompt [$([[ $def == Y ]] && echo Y/n || echo y/N)]: " ans
-  ans="${ans:-$def}"
-  [[ "$ans" =~ ^[Yy] ]]
-}
-
-echo
-info "Git identity (used for your commits; Enter keeps the value shown)"
-GIT_NAME=""; GIT_EMAIL=""
-while [[ -z "$GIT_NAME" ]];  do GIT_NAME="$(ask "  Full name" "$(git config --global user.name 2>/dev/null || true)")"; done
-while [[ ! "$GIT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]]; do
-  GIT_EMAIL="$(ask "  Email (use your GitHub email or its noreply address)" "$(git config --global user.email 2>/dev/null || true)")"
-done
-
-echo
-MAKE_SSH_KEY=0
-SSH_PASSPHRASE=""
-if [[ -f "$SSH_KEY" ]]; then
-  info "SSH key: $(tilde "$SSH_KEY") already exists, keeping it"
-else
-  info "SSH key for GitHub"
-  if ask_yes "  Create an SSH key now?" Y; then
-    MAKE_SSH_KEY=1
-    while true; do
-      read -rsp "  Passphrase (Enter for none): " SSH_PASSPHRASE; echo
-      [[ -z "$SSH_PASSPHRASE" ]] && break
-      read -rsp "  Same passphrase again: " p2; echo
-      [[ "$SSH_PASSPHRASE" == "$p2" ]] && break
-      warn "  They did not match, try again."
-    done
-    unset p2
-  fi
-fi
-
-echo
-info "That is everything. Installing now; this takes a while and needs no input."
-
-# --- steps ---
+# ===========================================================================
+# Base: always set up
+# ===========================================================================
 
 # Print wsl.conf with systemd=true under [boot]. Adds [boot] if it's missing.
 wsl_conf_with_systemd() {
@@ -167,17 +178,11 @@ wsl_conf_with_systemd() {
     }
     in_boot && /^[[:space:]]*systemd[[:space:]]*=/ { next }
     { print }
-    END {
-      if (!done) {
-        if (NR > 0) print ""
-        print "[boot]"
-        print "systemd=true"
-      }
-    }
+    END { if (!done) { if (NR > 0) print ""; print "[boot]"; print "systemd=true" } }
   '
 }
 
-step_wsl_systemd() {
+systemd_install() {
   local current="" wanted
   if [[ -f /etc/wsl.conf ]]; then
     current="$(cat /etc/wsl.conf)"
@@ -189,23 +194,31 @@ step_wsl_systemd() {
     printf '%s\n' "$wanted" | sudo tee /etc/wsl.conf >/dev/null
     note "set systemd=true in /etc/wsl.conf"
   fi
-  if systemd_running; then
-    ok "systemd is running"
-  else
-    warn "systemd is on in /etc/wsl.conf; it starts after 'wsl --shutdown' (Docker needs it)"
+  if systemd_running; then ok "systemd is running"
+  else warn "systemd is on in /etc/wsl.conf; it starts after 'wsl --shutdown' (Docker needs it)"
+  fi
+}
+systemd_check() {
+  local kernel; kernel="$(uname -r)"
+  if [[ "$kernel" == *WSL2* || "$kernel" == *microsoft-standard* ]]; then report PASS "WSL 2" "$kernel"
+  elif grep -qi microsoft /proc/version 2>/dev/null; then report WARN "WSL 2" "looks like WSL 1; run 'wsl --set-version Ubuntu 2' in PowerShell"
+  else report WARN "WSL" "not running under WSL"
+  fi
+  if systemd_running; then report PASS "systemd"
+  else report FAIL "systemd" "not running; run 'wsl --shutdown' in PowerShell and reopen Ubuntu"
   fi
 }
 
-step_apt_base() {
+apt_install() {
   sudo apt-get update -y
   sudo apt-get upgrade -y
   local available=() missing=() p
-  for p in "${APT_PACKAGES[@]}"; do
+  for p in "${APT[@]}"; do
     if apt-cache show "$p" >/dev/null 2>&1; then available+=("$p"); else missing+=("$p"); fi
   done
   sudo apt-get install -y --no-install-recommends "${available[@]}"
   ok "apt packages installed (${#available[@]})"
-  if (( ${#missing[@]} )); then note "not in apt, installed another way below if needed: ${missing[*]}"; fi
+  if (( ${#missing[@]} )); then note "not available in this Ubuntu release, skipped: ${missing[*]}"; fi
 
   # Ubuntu calls these batcat and fdfind
   [[ -x /usr/bin/batcat && ! -e "$HOME/.local/bin/bat" ]] && ln -s /usr/bin/batcat "$HOME/.local/bin/bat"
@@ -226,174 +239,25 @@ step_apt_base() {
   fi
   return 0
 }
-
-step_lazygit_fallback() {
-  if have lazygit; then ok "lazygit $(lazygit --version | grep -o 'version=[^,]*' | cut -d= -f2)"; return; fi
-  local tag ver tmp
-  tag="$(gh_latest_tag jesseduffield/lazygit)"; ver="${tag#v}"
-  tmp="$(mktemp -d)"
-  local file="lazygit_${ver}_Linux_${ARCH_ALT}.tar.gz"
-  local base="https://github.com/jesseduffield/lazygit/releases/download/$tag"
-  local sha; sha="$(curl -fsSL "$base/checksums.txt" | awk -v f="$file" '$2 == f { print $1 }')"
-  fetch_verified "$base/$file" "$tmp/$file" "$sha"
-  tar -xzf "$tmp/$file" -C "$tmp" lazygit
-  install -m 0755 "$tmp/lazygit" "$HOME/.local/bin/lazygit"
-  rm -rf "$tmp"
-  ok "lazygit $ver (from GitHub release)"
-}
-
-step_oh_my_posh() {
-  if have oh-my-posh; then
-    oh-my-posh upgrade --force >/dev/null 2>&1 || true
-  else
-    run_installer https://ohmyposh.dev/install.sh -d "$HOME/.local/bin"
-  fi
-  mkdir -p "$HOME/.config/ohmyposh"
-  if [[ ! -f "$HOME/.config/ohmyposh/theme.omp.json" ]]; then
-    curl -fsSL "$POSH_THEME_URL" -o "$HOME/.config/ohmyposh/theme.omp.json"
-  fi
-  ok "oh-my-posh $(oh-my-posh version) (theme: ~/.config/ohmyposh/theme.omp.json)"
-}
-
-step_python() {
-  if have uv; then
-    uv self update >/dev/null 2>&1 || true
-  else
-    export UV_NO_MODIFY_PATH=1   # .zshenv handles PATH
-    run_installer https://astral.sh/uv/install.sh
-  fi
-  uv python install --default "$PYTHON_VERSION" 2>/dev/null || uv python install "$PYTHON_VERSION"
-  local py; py="$(uv python find "$PYTHON_VERSION" --no-project)"
-  ok "uv $(uv --version | awk '{print $2}'), Python $("$py" --version | awk '{print $2}')"
-}
-
-step_node() {
-  if ! have fnm; then
-    run_installer https://fnm.vercel.app/install --install-dir "$HOME/.local/share/fnm" --skip-shell
-  fi
-  eval "$(fnm env --shell bash)"
-  fnm install --lts
-  fnm default lts-latest
-  fnm use lts-latest >/dev/null
-  npm install -g pnpm@latest >/dev/null
-  ok "fnm $(fnm --version | awk '{print $2}'), Node $(node --version), npm $(npm --version), pnpm $(pnpm --version)"
-}
-
-step_go() {
-  local latest current=""
-  latest="$(curl -fsSL 'https://go.dev/VERSION?m=text' | sed -n 1p)"
-  [[ -x /usr/local/go/bin/go ]] && current="$(/usr/local/go/bin/go version | awk '{print $3}')"
-  if [[ "$current" == "$latest" ]]; then ok "Go ${latest#go} (already latest)"; return; fi
-  local file="${latest}.linux-${ARCH}.tar.gz" tmp sha
-  tmp="$(mktemp -d)"
-  sha="$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r --arg f "$file" '.[].files[] | select(.filename == $f) | .sha256')"
-  fetch_verified "https://go.dev/dl/$file" "$tmp/$file" "$sha"
-  sudo rm -rf /usr/local/go
-  sudo tar -C /usr/local -xzf "$tmp/$file"
-  rm -rf "$tmp"
-  ok "Go ${latest#go} installed in /usr/local/go"
-}
-
-step_docker() {
-  if ! have docker; then
-    local repo="https://download.docker.com/linux/ubuntu"
-    if curl -fsI "$repo/dists/$VERSION_CODENAME/Release" >/dev/null 2>&1; then
-      sudo install -m 0755 -d /etc/apt/keyrings
-      sudo curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/docker.asc
-      sudo chmod a+r /etc/apt/keyrings/docker.asc
-      echo "deb [arch=$ARCH signed-by=/etc/apt/keyrings/docker.asc] $repo $VERSION_CODENAME stable" \
-        | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-      sudo apt-get update -y
-      sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-      note "Docker from Docker's own repository"
-    else
-      note "Docker's repository has no '$VERSION_CODENAME' yet; using Ubuntu's docker.io package"
-      sudo apt-get install -y docker.io docker-buildx docker-compose-v2
+apt_check() {
+  local pkg status
+  for pkg in "${APT[@]}"; do
+    status="$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}' "$pkg" 2>/dev/null)"
+    if [[ "$status" == ii* ]]; then report PASS "$pkg" "${status##* }"
+    elif have "$pkg"; then report PASS "$pkg" "installed outside apt"
+    elif ! apt-cache show "$pkg" >/dev/null 2>&1; then report WARN "$pkg" "not available in this Ubuntu release"
+    else report FAIL "$pkg" "not installed; rerun provision.sh"
     fi
-  fi
-  if ! docker_group_listed; then
-    sudo usermod -aG docker "$USER"
-    note "added $USER to the docker group (takes effect in a new session)"
-  fi
-  if systemd_running; then
-    sudo systemctl enable --now docker >/dev/null 2>&1 || true
-  fi
-  ok "$(docker --version)"
-}
-
-step_kubectl() {
-  local latest current=""
-  latest="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
-  have kubectl && current="$(kubectl version --client -o json 2>/dev/null | jq -r .clientVersion.gitVersion)"
-  if [[ "$current" == "$latest" ]]; then ok "kubectl $latest (already latest)"; return; fi
-  local url="https://dl.k8s.io/release/$latest/bin/linux/$ARCH/kubectl" tmp
-  tmp="$(mktemp -d)"
-  fetch_verified "$url" "$tmp/kubectl" "$(curl -fsSL "$url.sha256")"
-  sudo install -m 0755 "$tmp/kubectl" /usr/local/bin/kubectl
-  rm -rf "$tmp"
-  ok "kubectl $latest"
-}
-
-step_k9s() {
-  local tag current=""
-  tag="$(gh_latest_tag derailed/k9s)"
-  have k9s && current="$(k9s version --short 2>/dev/null | awk '/Version/ {print $2}')"
-  if [[ "$current" == "$tag" ]]; then ok "k9s $tag (already latest)"; return; fi
-  local file="k9s_linux_${ARCH}.deb" base="https://github.com/derailed/k9s/releases/download/$tag" tmp sha
-  tmp="$(mktemp -d)"
-  sha="$(curl -fsSL "$base/checksums.sha256" | awk -v f="$file" '$2 == f { print $1 }')"
-  fetch_verified "$base/$file" "$tmp/$file" "$sha"
-  chmod 755 "$tmp"; chmod 644 "$tmp/$file"   # so apt's _apt user can read it
-  sudo apt-get install -y "$tmp/$file"
-  rm -rf "$tmp"
-  ok "k9s $tag"
-}
-
-step_minikube() {
-  local url="https://storage.googleapis.com/minikube/releases/latest/minikube-linux-$ARCH" tmp
-  local latest_sha; latest_sha="$(curl -fsSL "$url.sha256")"
-  if have minikube && echo "$latest_sha  $(command -v minikube)" | sha256sum --check --status; then
-    ok "minikube $(minikube version --short) (already latest)"
-  else
-    tmp="$(mktemp -d)"
-    fetch_verified "$url" "$tmp/minikube" "$latest_sha"
-    sudo install -m 0755 "$tmp/minikube" /usr/local/bin/minikube
-    rm -rf "$tmp"
-    ok "minikube $(minikube version --short)"
-  fi
-  if (( INSTALL_DOCKER )); then
-    minikube config set driver docker >/dev/null
-    note "minikube driver set to docker (start a cluster with: minikube start)"
-  else
-    note "Docker is turned off in config.sh; choose a minikube driver yourself"
+  done
+  check_cmd "bat" bat
+  check_cmd "fd" fd
+  check_cmd "wslview (open links)" wslview --version
+  if [[ "${BROWSER:-}" == "wslview" ]]; then report PASS "BROWSER" "wslview"
+  else report WARN "BROWSER" "not set to wslview; rerun provision.sh, then open a new terminal"
   fi
 }
 
-# From GitHub's apt repo; Ubuntu's gh package lags well behind.
-step_gh() {
-  local key=/etc/apt/keyrings/githubcli-archive-keyring.gpg
-  local list=/etc/apt/sources.list.d/github-cli.list
-  if [[ ! -f "$list" ]]; then
-    sudo install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee "$key" >/dev/null
-    sudo chmod go+r "$key"
-    echo "deb [arch=$ARCH signed-by=$key] https://cli.github.com/packages stable main" | sudo tee "$list" >/dev/null
-    sudo apt-get update -y
-  fi
-  sudo apt-get install -y gh
-  ok "$(gh --version | head -n1)"
-}
-
-step_claude_code() {
-  if have claude; then
-    claude update >/dev/null 2>&1 || true
-  else
-    run_installer https://claude.ai/install.sh
-  fi
-  ok "Claude Code $(claude --version 2>/dev/null | head -n1)"
-}
-
-step_git_config() {
+git_install() {
   git config --global user.name  "$GIT_NAME"
   git config --global user.email "$GIT_EMAIL"
   git config --global init.defaultBranch main
@@ -410,6 +274,19 @@ step_git_config() {
   fi
   ok "git configured for $GIT_NAME"
 }
+git_check() {
+  local name email
+  name="$(git config --global user.name 2>/dev/null)"
+  email="$(git config --global user.email 2>/dev/null)"
+  if [[ -n "$name"  ]]; then report PASS "git user.name"  "$name";  else report FAIL "git user.name"  "not set"; fi
+  if [[ -n "$email" ]]; then report PASS "git user.email" "$email"; else report FAIL "git user.email" "not set"; fi
+  if [[ "$(git config --global init.defaultBranch)" == "main" ]]; then report PASS "default branch" "main"
+  else report WARN "default branch" "not 'main'"
+  fi
+  if [[ "$(git config --global core.pager)" == "delta" ]]; then report PASS "git pager" "delta"
+  else report WARN "git pager" "delta not set as pager"
+  fi
+}
 
 # Is there a Host entry for exactly github.com? (github.com-work doesn't count)
 ssh_config_has_github() {
@@ -417,7 +294,7 @@ ssh_config_has_github() {
     grep -Eiq '^[[:space:]]*Host[[:space:]]+([^#]*[[:space:]])?github\.com([[:space:]]|#|$)' "$HOME/.ssh/config"
 }
 
-step_ssh_key() {
+ssh_install() {
   mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
   if (( MAKE_SSH_KEY )) && [[ ! -f "$SSH_KEY" ]]; then
     ssh-keygen -t ed25519 -C "$GIT_EMAIL" -f "$SSH_KEY" -N "$SSH_PASSPHRASE" -q
@@ -444,11 +321,29 @@ step_ssh_key() {
     ok "added github.com to ~/.ssh/config"
   fi
 }
+ssh_check() {
+  local label perms out
+  label="$(tilde "$SSH_KEY")"
+  if [[ -f "$SSH_KEY" ]]; then
+    perms="$(stat -c %a "$SSH_KEY")"
+    if [[ "$perms" == "600" ]]; then report PASS "SSH key" "$label"
+    else report WARN "SSH key" "permissions are $perms; run: chmod 600 $label"
+    fi
+  else
+    report FAIL "SSH key" "$label missing"
+  fi
+  out="$(ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 || true)"
+  if [[ "$out" == *"successfully authenticated"* ]]; then report PASS "GitHub SSH" "$(grep -oE 'Hi [^!]+' <<<"$out")"
+  elif [[ "$out" == *"passphrase"* || "$out" == *"Permission denied"* ]]; then
+    report FAIL "GitHub SSH" "key not accepted; add $label.pub at github.com/settings/ssh/new"
+  else report WARN "GitHub SSH" "could not check: ${out%%$'\n'*}"
+  fi
+}
 
-step_shell_config() {
+shell_install() {
   mkdir -p "$CODE_DIR"
 
-  # same dirs as PATH_DIRS in lib.sh
+  # same dirs as PATH_DIRS above
   local d zsh_path=""
   for d in "${PATH_DIRS[@]}"; do zsh_path+=" \"${d/#$HOME/\$HOME}\""; done
   write_block "$HOME/.zshenv" "
@@ -502,35 +397,357 @@ command -v oh-my-posh >/dev/null && eval "$(oh-my-posh init zsh --config ~/.conf
   fi
   ok "shell config written (~/.zshenv, ~/.zshrc), $(tilde "$CODE_DIR") created"
 }
+shell_check() {
+  local shell_now zerr f
+  shell_now="$(login_shell)"
+  if [[ "$shell_now" == *zsh ]]; then report PASS "default shell" "$shell_now"
+  else report FAIL "default shell" "is $shell_now; rerun provision.sh"
+  fi
+  for f in .zshrc .zshenv; do
+    if grep -qxF "$MANAGED_START" "$HOME/$f" 2>/dev/null; then report PASS "~/$f"
+    else report FAIL "~/$f" "managed block missing"
+    fi
+  done
+  if have zsh; then
+    # zsh with no tty complains about zle; harmless
+    zerr="$(zsh -ic 'exit' 2>&1 >/dev/null | grep -v "can't change option: zle")"
+    if [[ -z "$zerr" ]]; then report PASS "zsh starts cleanly"
+    else report WARN "zsh starts cleanly" "startup printed: ${zerr%%$'\n'*}"
+    fi
+  fi
+  if [[ -d "$CODE_DIR" ]]; then report PASS "$(tilde "$CODE_DIR")"
+  else report WARN "$(tilde "$CODE_DIR")" "missing; mkdir -p $(tilde "$CODE_DIR")"
+  fi
+}
 
-run_step       "WSL: systemd"              step_wsl_systemd
-run_step       "Base system + tools (apt)" step_apt_base
-run_step       "lazygit"                   step_lazygit_fallback
-run_step       "oh-my-posh"                step_oh_my_posh
-run_step_if "$INSTALL_PYTHON"      "Python (uv)"       step_python
-run_step_if "$INSTALL_NODE"        "Node (fnm + pnpm)" step_node
-run_step_if "$INSTALL_GO"          "Go"                step_go
-run_step_if "$INSTALL_DOCKER"      "Docker Engine"     step_docker
-run_step_if "$INSTALL_K8S"         "kubectl"           step_kubectl
-run_step_if "$INSTALL_K8S"         "k9s"               step_k9s
-run_step_if "$INSTALL_K8S"         "minikube"          step_minikube
-run_step_if "$INSTALL_GH"          "GitHub CLI"        step_gh
-run_step_if "$INSTALL_CLAUDE_CODE" "Claude Code"       step_claude_code
-run_step       "Git config"                step_git_config
-run_step       "SSH"                       step_ssh_key
-run_step       "Shell config (zsh)"        step_shell_config
+# ===========================================================================
+# Tools: the ones listed in TOOLS in config.sh
+# ===========================================================================
+
+ohmyposh_install() {
+  if have oh-my-posh; then oh-my-posh upgrade --force >/dev/null 2>&1 || true
+  else run_installer https://ohmyposh.dev/install.sh -d "$HOME/.local/bin"
+  fi
+  mkdir -p "$HOME/.config/ohmyposh"
+  if [[ ! -f "$HOME/.config/ohmyposh/theme.omp.json" ]]; then
+    curl -fsSL "$POSH_THEME_URL" -o "$HOME/.config/ohmyposh/theme.omp.json"
+  fi
+  ok "oh-my-posh $(oh-my-posh version) (theme: ~/.config/ohmyposh/theme.omp.json)"
+}
+ohmyposh_check() {
+  check_cmd "oh-my-posh" oh-my-posh version
+  if [[ -f "$HOME/.config/ohmyposh/theme.omp.json" ]]; then report PASS "oh-my-posh theme" "~/.config/ohmyposh/theme.omp.json"
+  else report FAIL "oh-my-posh theme" "~/.config/ohmyposh/theme.omp.json missing"
+  fi
+}
+
+python_install() {
+  if have uv; then uv self update >/dev/null 2>&1 || true
+  else
+    export UV_NO_MODIFY_PATH=1   # .zshenv handles PATH
+    run_installer https://astral.sh/uv/install.sh
+  fi
+  uv python install --default "$PYTHON_VERSION" 2>/dev/null || uv python install "$PYTHON_VERSION"
+  local py; py="$(uv python find "$PYTHON_VERSION" --no-project)"
+  ok "uv $(uv --version | awk '{print $2}'), Python $("$py" --version | awk '{print $2}')"
+}
+python_check() {
+  check_cmd "uv" uv
+  have uv || return 0
+  local py; py="$(uv python find "$PYTHON_VERSION" --no-project 2>/dev/null)"
+  if [[ -n "$py" ]]; then report PASS "Python $PYTHON_VERSION" "$("$py" --version 2>&1 | awk '{print $2}')"
+  else report FAIL "Python $PYTHON_VERSION" "not installed; run: uv python install $PYTHON_VERSION"
+  fi
+}
+
+node_install() {
+  if ! have fnm; then
+    run_installer https://fnm.vercel.app/install --install-dir "$HOME/.local/share/fnm" --skip-shell
+  fi
+  eval "$(fnm env --shell bash)"
+  fnm install --lts
+  fnm default lts-latest
+  fnm use lts-latest >/dev/null
+  npm install -g pnpm@latest >/dev/null
+  ok "fnm $(fnm --version | awk '{print $2}'), Node $(node --version), npm $(npm --version), pnpm $(pnpm --version)"
+}
+node_check() {
+  check_cmd "fnm" fnm
+  if have fnm; then eval "$(fnm env --shell bash)"; fnm use default >/dev/null 2>&1; fi
+  check_cmd "node" node
+  check_cmd "npm" npm
+  check_cmd "pnpm" pnpm
+}
+
+go_install() {
+  local latest current="" file tmp sha
+  latest="$(curl -fsSL 'https://go.dev/VERSION?m=text' | sed -n 1p)"
+  [[ -x /usr/local/go/bin/go ]] && current="$(/usr/local/go/bin/go version | awk '{print $3}')"
+  if [[ "$current" == "$latest" ]]; then ok "Go ${latest#go} (already latest)"; return; fi
+  file="${latest}.linux-${ARCH}.tar.gz"
+  tmp="$(mktemp -d)"
+  sha="$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r --arg f "$file" '.[].files[] | select(.filename == $f) | .sha256')"
+  fetch_verified "https://go.dev/dl/$file" "$tmp/$file" "$sha"
+  sudo rm -rf /usr/local/go
+  sudo tar -C /usr/local -xzf "$tmp/$file"
+  rm -rf "$tmp"
+  ok "Go ${latest#go} installed in /usr/local/go"
+}
+go_check() { check_cmd "go" go version; }
+
+docker_install() {
+  if ! have docker; then
+    local repo="https://download.docker.com/linux/ubuntu"
+    if curl -fsI "$repo/dists/$VERSION_CODENAME/Release" >/dev/null 2>&1; then
+      sudo install -m 0755 -d /etc/apt/keyrings
+      sudo curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/docker.asc
+      sudo chmod a+r /etc/apt/keyrings/docker.asc
+      echo "deb [arch=$ARCH signed-by=/etc/apt/keyrings/docker.asc] $repo $VERSION_CODENAME stable" \
+        | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+      sudo apt-get update -y
+      sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      note "Docker from Docker's own repository"
+    else
+      note "Docker's repository has no '$VERSION_CODENAME' yet; using Ubuntu's docker.io package"
+      sudo apt-get install -y docker.io docker-buildx docker-compose-v2
+    fi
+  fi
+  if ! docker_group_listed; then
+    sudo usermod -aG docker "$USER"
+    note "added $USER to the docker group (takes effect in a new session)"
+  fi
+  if systemd_running; then sudo systemctl enable --now docker >/dev/null 2>&1 || true; fi
+  ok "$(docker --version)"
+}
+docker_check() {
+  check_cmd "docker" docker
+  have docker || return 0
+  if docker compose version >/dev/null 2>&1; then report PASS "docker compose" "$(version_of docker compose version)"
+  else report WARN "docker compose" "plugin not found"
+  fi
+  if docker_group_active; then report PASS "docker group"
+  elif docker_group_listed; then report WARN "docker group" "added but not active; run 'wsl --shutdown' and reopen Ubuntu"
+  else report FAIL "docker group" "$USER is not in it; rerun provision.sh"
+  fi
+  if docker info >/dev/null 2>&1; then report PASS "docker daemon" "running, usable without sudo"
+  else report FAIL "docker daemon" "not reachable; try: sudo systemctl start docker"
+  fi
+}
+
+k8s_install() {
+  local latest current="" url tmp tag file base sha
+
+  # kubectl
+  latest="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+  have kubectl && current="$(kubectl version --client -o json 2>/dev/null | jq -r .clientVersion.gitVersion)"
+  if [[ "$current" == "$latest" ]]; then ok "kubectl $latest (already latest)"
+  else
+    url="https://dl.k8s.io/release/$latest/bin/linux/$ARCH/kubectl"
+    tmp="$(mktemp -d)"
+    fetch_verified "$url" "$tmp/kubectl" "$(curl -fsSL "$url.sha256")"
+    sudo install -m 0755 "$tmp/kubectl" /usr/local/bin/kubectl
+    rm -rf "$tmp"
+    ok "kubectl $latest"
+  fi
+
+  # k9s
+  tag="$(gh_latest_tag derailed/k9s)"; current=""
+  have k9s && current="$(k9s version --short 2>/dev/null | awk '/Version/ {print $2}')"
+  if [[ "$current" == "$tag" ]]; then ok "k9s $tag (already latest)"
+  else
+    file="k9s_linux_${ARCH}.deb"
+    base="https://github.com/derailed/k9s/releases/download/$tag"
+    tmp="$(mktemp -d)"
+    sha="$(curl -fsSL "$base/checksums.sha256" | awk -v f="$file" '$2 == f { print $1 }')"
+    fetch_verified "$base/$file" "$tmp/$file" "$sha"
+    chmod 755 "$tmp"; chmod 644 "$tmp/$file"   # so apt's _apt user can read it
+    sudo apt-get install -y "$tmp/$file"
+    rm -rf "$tmp"
+    ok "k9s $tag"
+  fi
+
+  # minikube (no version file, so compare against the latest binary's hash)
+  url="https://storage.googleapis.com/minikube/releases/latest/minikube-linux-$ARCH"
+  sha="$(curl -fsSL "$url.sha256")"
+  if have minikube && echo "$sha  $(command -v minikube)" | sha256sum --check --status; then
+    ok "minikube $(minikube version --short) (already latest)"
+  else
+    tmp="$(mktemp -d)"
+    fetch_verified "$url" "$tmp/minikube" "$sha"
+    sudo install -m 0755 "$tmp/minikube" /usr/local/bin/minikube
+    rm -rf "$tmp"
+    ok "minikube $(minikube version --short)"
+  fi
+  if has_tool docker; then
+    minikube config set driver docker >/dev/null
+    note "minikube driver set to docker (start a cluster with: minikube start)"
+  else
+    note "docker isn't in TOOLS; choose a minikube driver yourself"
+  fi
+}
+k8s_check() {
+  check_cmd "kubectl" kubectl version --client
+  check_cmd "k9s" k9s version --short
+  check_cmd "minikube" minikube version --short
+  if have minikube && has_tool docker; then
+    local drv; drv="$(minikube config get driver 2>/dev/null)"
+    if [[ "$drv" == "docker" ]]; then report PASS "minikube driver" "docker"
+    else report WARN "minikube driver" "is '${drv:-unset}'; run: minikube config set driver docker"
+    fi
+  fi
+}
+
+# From GitHub's apt repo; Ubuntu's gh package lags well behind.
+gh_install() {
+  local key=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+  local list=/etc/apt/sources.list.d/github-cli.list
+  if [[ ! -f "$list" ]]; then
+    sudo install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee "$key" >/dev/null
+    sudo chmod go+r "$key"
+    echo "deb [arch=$ARCH signed-by=$key] https://cli.github.com/packages stable main" | sudo tee "$list" >/dev/null
+    sudo apt-get update -y
+  fi
+  sudo apt-get install -y gh
+  ok "$(gh --version | head -n1)"
+}
+gh_check() {
+  check_cmd "GitHub CLI" gh
+  have gh || return 0
+  if gh auth status >/dev/null 2>&1; then report PASS "gh login" "logged in"
+  else report WARN "gh login" "not logged in; run: gh auth login"
+  fi
+}
+
+claude_install() {
+  if have claude; then claude update >/dev/null 2>&1 || true
+  else run_installer https://claude.ai/install.sh
+  fi
+  ok "Claude Code $(claude --version 2>/dev/null | head -n1)"
+}
+claude_check() { check_cmd "Claude Code" claude; }
+
+# ===========================================================================
+# --check
+# ===========================================================================
+if [[ "$MODE" == check ]]; then
+  printf '%sChecking %s%s\n' "$C_BOLD" "$USER" "$C_OFF"
+  heading "WSL";          systemd_check
+  heading "apt packages"; apt_check
+  heading "Shell";        shell_check
+  skipped=()
+  for t in "${ALL_TOOLS[@]}"; do
+    if has_tool "$t"; then heading "${TITLE[$t]}"; "${t}_check"; else skipped+=("$t"); fi
+  done
+  heading "Git";          git_check
+  heading "SSH";          ssh_check
+
+  echo
+  if (( ${#skipped[@]} )); then note "not in TOOLS, not checked: ${skipped[*]}"; fi
+  printf '%s%d passed%s, %s%d warnings%s, %s%d failed%s\n' \
+    "$C_GREEN" "$PASSES" "$C_OFF" "$C_YELLOW" "$WARNS" "$C_OFF" "$C_RED" "$FAILS" "$C_OFF"
+  if (( FAILS )); then echo "Rerun provision.sh to fix most failures, then check again."; exit 1; fi
+  exit 0
+fi
+
+# ===========================================================================
+# Install
+# ===========================================================================
+set -Ee
+
+# --- preflight ---
+if (( EUID == 0 )); then
+  echo "Run this as your normal user, not root (it uses sudo where needed)." >&2
+  exit 1
+fi
+if ! grep -qi microsoft /proc/version 2>/dev/null; then
+  warn "This does not look like WSL. Continuing anyway."
+fi
+ARCH="$(dpkg --print-architecture)"   # amd64 or arm64
+case "$ARCH" in amd64|arm64) ;; *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;; esac
+# shellcheck disable=SC1091
+. /etc/os-release
+export DEBIAN_FRONTEND=noninteractive
+mkdir -p "$HOME/.local/bin"
+
+# --- questions ---
+printf '%sWSL provisioning for %s (%s, %s)%s\n\n' "$C_BOLD" "$USER" "$PRETTY_NAME" "$ARCH" "$C_OFF"
+
+info "sudo password (asked once, kept alive while the script runs)"
+sudo -v
+( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) 2>/dev/null &
+SUDO_KEEPALIVE_PID=$!
+trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
+
+ask() {  # ask "Prompt" "default" -> echoes the answer
+  local prompt="$1" def="${2:-}" ans
+  if [[ -n "$def" ]]; then read -rp "$prompt [$def]: " ans; else read -rp "$prompt: " ans; fi
+  echo "${ans:-$def}"
+}
+ask_yes() {  # ask_yes "Prompt" "Y|N"
+  local prompt="$1" def="${2:-Y}" ans
+  read -rp "$prompt [$([[ $def == Y ]] && echo Y/n || echo y/N)]: " ans
+  ans="${ans:-$def}"
+  [[ "$ans" =~ ^[Yy] ]]
+}
+email_ok() { [[ "$1" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]]; }
+
+if [[ -n "$GIT_NAME" && -n "$GIT_EMAIL" ]]; then
+  email_ok "$GIT_EMAIL" || { echo "config.sh: GIT_EMAIL doesn't look like an email: $GIT_EMAIL" >&2; exit 1; }
+  info "Git identity from config: $GIT_NAME <$GIT_EMAIL>"
+else
+  echo
+  info "Git identity (used for your commits; Enter keeps the value shown)"
+  while [[ -z "$GIT_NAME" ]]; do GIT_NAME="$(ask "  Full name" "$(git config --global user.name 2>/dev/null || true)")"; done
+  until email_ok "$GIT_EMAIL"; do
+    GIT_EMAIL="$(ask "  Email (your GitHub email or its noreply address)" "$(git config --global user.email 2>/dev/null || true)")"
+  done
+fi
+
+MAKE_SSH_KEY=0
+SSH_PASSPHRASE=""
+if [[ -f "$SSH_KEY" ]]; then
+  info "SSH key: $(tilde "$SSH_KEY") already exists, keeping it"
+else
+  echo
+  info "SSH key for GitHub"
+  if ask_yes "  Create an SSH key now?" Y; then
+    MAKE_SSH_KEY=1
+    while true; do
+      read -rsp "  Passphrase (Enter for none): " SSH_PASSPHRASE; echo
+      [[ -z "$SSH_PASSPHRASE" ]] && break
+      read -rsp "  Same passphrase again: " p2; echo
+      [[ "$SSH_PASSPHRASE" == "$p2" ]] && break
+      warn "  They did not match, try again."
+    done
+    unset p2
+  fi
+fi
+
+echo
+info "That is everything. Installing now; this takes a while and needs no input."
+
+# --- steps ---
+run_step "WSL: systemd"      systemd_install
+run_step "Base system (apt)" apt_install
+skipped=()
+for t in "${ALL_TOOLS[@]}"; do
+  if has_tool "$t"; then run_step "${TITLE[$t]}" "${t}_install"; else skipped+=("$t"); fi
+done
+run_step "Git config"         git_install
+run_step "SSH"                ssh_install
+run_step "Shell config (zsh)" shell_install
+if (( ${#skipped[@]} )); then echo; note "not in TOOLS, skipped: ${skipped[*]}"; fi
 
 # The steps ran in subshells, so work this out here.
+NEEDS_RESTART=0
 systemd_running || NEEDS_RESTART=1
-if (( INSTALL_DOCKER )) && have docker && ! docker_group_active; then NEEDS_RESTART=1; fi
-[[ "$(login_shell)" != "$(command -v zsh)" ]] || [[ "${SHELL:-}" == *zsh ]] || NEEDS_RESTART=1
+if has_tool docker && have docker && ! docker_group_active; then NEEDS_RESTART=1; fi
+if [[ "$(login_shell)" == "$(command -v zsh)" && "${SHELL:-}" != *zsh ]]; then NEEDS_RESTART=1; fi
 
 # --- add the ssh key to github ---
-# ssh -T exits 1 even when it works, so check the message instead.
-github_ssh_ok() { local out; out="$(ssh -T "$@" git@github.com 2>&1 || true)"; [[ "$out" == *"successfully authenticated"* ]]; }
-
 if [[ -f "$SSH_KEY.pub" ]] && ! github_ssh_ok -o BatchMode=yes -o ConnectTimeout=10; then
-  printf '\n%sAdd your SSH key to GitHub%s\n' "$C_BOLD" "$C_OFF"
+  heading "Add your SSH key to GitHub"
   echo "  Your public key (safe to share):"
   echo
   cat "$SSH_KEY.pub"
@@ -542,17 +759,15 @@ if [[ -f "$SSH_KEY.pub" ]] && ! github_ssh_ok -o BatchMode=yes -o ConnectTimeout
   fi
   read -rp "  Press Enter once you have added it (or type s to skip): " ans || ans="s"
   if [[ "${ans:-}" != "s" ]]; then
-    if github_ssh_ok; then
-      ok "GitHub accepts your SSH key"
-    else
-      warn "GitHub did not accept the key yet. Test later with: ssh -T git@github.com"
+    if github_ssh_ok; then ok "GitHub accepts your SSH key"
+    else warn "GitHub did not accept the key yet. Test later with: ssh -T git@github.com"
     fi
   fi
 fi
 
 # --- gh login ---
-if (( INSTALL_GH )) && have gh && ! gh auth status >/dev/null 2>&1; then
-  printf '\n%sLog in to the GitHub CLI%s\n' "$C_BOLD" "$C_OFF"
+if has_tool gh && have gh && ! gh auth status >/dev/null 2>&1; then
+  heading "Log in to the GitHub CLI"
   if ask_yes "  Run 'gh auth login' now?" Y; then
     # the SSH key is handled above, so don't let gh upload another one
     BROWSER=wslview gh auth login --hostname github.com --git-protocol ssh --web --skip-ssh-key \
@@ -575,4 +790,4 @@ if (( NEEDS_RESTART )); then
   echo "  (turns on systemd/Docker, the docker group and zsh for your account)"
 fi
 echo
-echo "Check everything with:  bash \"$PROVISION_DIR/verify.sh\""
+echo "Check everything with:  bash \"$DIR/provision.sh\" --check"
