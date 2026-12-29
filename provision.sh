@@ -228,14 +228,18 @@ apt_install() {
   # (older copies of ours get replaced, anyone else's is left alone)
   local shim="$HOME/.local/bin/wslview"
   if [[ ! -x /usr/bin/wslview ]] &&
-     { [[ ! -e "$shim" ]] || { grep -q 'stand-in for wslu wslview' "$shim" && ! grep -q 'shim 1.1' "$shim"; }; }; then
+     { [[ ! -e "$shim" ]] || { grep -q 'stand-in for wslu wslview' "$shim" && ! grep -q 'shim 1.2' "$shim"; }; }; then
     # shellcheck disable=SC2016
     printf '%s\n' '#!/bin/sh' '# Opens a URL or file with Windows (stand-in for wslu wslview).' \
-      '[ "$1" = "--version" ] && { echo "wslview shim 1.1"; exit 0; }' \
+      '[ "$1" = "--version" ] && { echo "wslview shim 1.2"; exit 0; }' \
+      '# explorer.exe opens a File Explorer window if the link is very long (some logins)' \
+      'case "$1" in' \
+      '  http://*|https://*) exec /mnt/c/Windows/System32/rundll32.exe url.dll,FileProtocolHandler "$1" ;;' \
+      'esac' \
       '/mnt/c/Windows/explorer.exe "$@"' \
       'exit 0   # explorer.exe exits 1 even when it works' > "$shim"
     chmod +x "$shim"
-    note "wslview stand-in written (~/.local/bin/wslview -> explorer.exe)"
+    note "wslview stand-in written (~/.local/bin/wslview)"
   fi
   return 0
 }
