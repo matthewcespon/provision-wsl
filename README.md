@@ -60,11 +60,8 @@ bash provision.sh --check   # read-only, no sudo
 
 Each line is PASS, WARN or FAIL with a hint on how to fix it.
 
-To try a local Kubernetes cluster:
-
-```bash
-minikube start && k9s   # :q quits k9s, minikube stop when you're done
-```
+To see your containers, run `lazydocker`: logs, restart, and `E` for a shell
+inside one. `q` quits.
 
 You can run `provision.sh` again any time. Anything already installed gets
 skipped or updated, and if a step fails (usually a network blip), the other
@@ -75,7 +72,7 @@ steps still run. Running it again usually fixes the failed step.
 **apt:** build-essential, pkg-config, curl, wget, ca-certificates, gnupg, unzip,
 zip, git, jq, tree, btop, openssh-client, zsh, zsh-autosuggestions,
 zsh-syntax-highlighting, ripgrep, fd, bat, eza, fzf, zoxide, tmux, git-delta,
-direnv, lazygit
+direnv, lazygit, postgresql-client (`psql`)
 
 **Other tools:**
 
@@ -86,12 +83,13 @@ direnv, lazygit
 | fnm | Node LTS, plus pnpm |
 | Go | latest, in `/usr/local/go` |
 | Docker Engine | with compose and buildx, from Docker's apt repo |
-| kubectl, k9s, minikube | minikube uses the docker driver |
+| lazydocker | terminal UI for Docker, installed with it |
+| kubectl, k9s, minikube | off by default, see [Kubernetes](#kubernetes) |
 | GitHub CLI (gh) | from GitHub's apt repo (Ubuntu's is out of date) |
 | Claude Code | |
 
-Go, kubectl, k9s and minikube are checked against their
-published sha256 before installing.
+Go, lazydocker, kubectl, k9s and minikube are checked against their published
+sha256 before installing.
 
 ## What it changes
 
@@ -103,7 +101,7 @@ published sha256 before installing.
 - default shell changes to zsh
 - you're added to the `docker` group
 - global git config: your name and email, `main` as the default branch, delta
-  as the pager, and a few other defaults (see `step_git_config`)
+  as the pager, and a few other defaults (see `git_install`)
 - `~/.ssh/config`: adds a `github.com` entry if you don't have one
 - `~/.ssh/known_hosts`: adds GitHub's host keys
 - creates `~/code`
@@ -121,22 +119,19 @@ lazygit, `k` is kubectl, `open` opens a file or URL in Windows.
 - Ctrl+R searches history with fzf, Ctrl+T finds files.
 - To change the prompt, edit `~/.config/ohmyposh/theme.omp.json` or swap in any
   theme from https://ohmyposh.dev/docs/themes.
-- minikube wants about 2 CPUs and 2 GB of RAM. If WSL runs out of memory, set
-  limits in `C:\Users\<you>\.wslconfig`.
 
 ## Changing what gets installed
 
 Everything is in `config.sh`. The main setting is the tool list, one group
-per line. To skip a group, put a `#` in front of its line. Here, no
-Kubernetes tools at all:
+per line. To skip a group, put a `#` in front of its line. Here, no Go:
 
 ```bash
 TOOLS=(
   ohmyposh   # prompt theme
   python     # uv + Python
   node       # fnm, Node LTS, pnpm
-  go         # latest, in /usr/local/go
-  docker     # Docker Engine + compose
+# go         # latest, in /usr/local/go
+  docker     # Docker Engine + compose, lazydocker
 # k8s        # kubectl, k9s, minikube
   gh         # GitHub CLI
   claude     # Claude Code
@@ -160,6 +155,21 @@ TOOLS=(ohmyposh python node gh)
 GIT_NAME="Your Name"
 GIT_EMAIL="you@example.com"
 ```
+
+## Kubernetes
+
+Docker Compose is enough for local work, so the Kubernetes tools are off. If you
+want them, remove the `#` in front of `k8s` in `config.sh` and run
+`provision.sh` again. Then:
+
+```bash
+minikube start && k9s   # :q quits k9s, minikube stop when you're done
+```
+
+minikube wants about 2 CPUs and 2 GB of RAM. If WSL runs out of memory, set
+limits in `C:\Users\<you>\.wslconfig`.
+
+Turning it off doesn't uninstall anything you already have.
 
 ## Files
 

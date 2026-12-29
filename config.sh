@@ -8,8 +8,8 @@ TOOLS=(
   python     # uv + Python $PYTHON_VERSION
   node       # fnm, Node LTS, pnpm
   go         # latest, in /usr/local/go
-  docker     # Docker Engine + compose
-  k8s        # kubectl, k9s, minikube
+  docker     # Docker Engine + compose, lazydocker
+# k8s        # kubectl, k9s, minikube (off by default)
   gh         # GitHub CLI
   claude     # Claude Code
 )
@@ -20,6 +20,7 @@ APT=(
   build-essential pkg-config curl wget ca-certificates gnupg unzip zip git jq tree btop openssh-client
   zsh zsh-autosuggestions zsh-syntax-highlighting
   ripgrep fd-find bat eza fzf zoxide tmux git-delta direnv lazygit
+  postgresql-client
 )
 
 # Fill these in to skip the questions. Left empty, you're asked (with your

@@ -61,6 +61,21 @@ note()    { printf '%s  ..%s %s\n' "$C_DIM" "$C_OFF" "$*"; }
 warn()    { printf '%s  !!%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
 heading() { printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_OFF"; }
 
+# Title in a line across the terminal:  rule "Docker" "6/12"  ->  ── 6/12  Docker ─────
+rule() {
+  local title="$1" count="${2:-}" cols="" line
+  [[ -t 1 ]] && cols="$(stty size 2>/dev/null </dev/tty | cut -d' ' -f2)"
+  (( ${cols:-0} > 0 )) || cols=80
+  local used=$(( ${#title} + 4 ))
+  if [[ -n "$count" ]]; then used=$(( used + ${#count} + 2 )); fi
+  line="$(printf '%*s' "$(( cols > used ? cols - used : 0 ))" '')"
+  printf '\n%s──%s %s%s%s%s %s%s%s\n' "$C_BLUE" "$C_OFF" "${count:+$C_BLUE$count$C_OFF  }" \
+    "$C_BOLD" "$title" "$C_OFF" "$C_BLUE" "${line// /─}" "$C_OFF"
+}
+
+# 75 -> 1m 15s
+duration() { if (( $1 < 60 )); then echo "${1}s"; else echo "$(( $1 / 60 ))m $(( $1 % 60 ))s"; fi; }
+
 # --check results: report PASS|WARN|FAIL label [detail]
 PASSES=0; WARNS=0; FAILS=0
 report() {
@@ -111,11 +126,15 @@ github_ssh_ok() { local out; out="$(ssh -T "$@" git@github.com 2>&1 || true)"; [
 
 # --- install helpers ---
 FAILED_STEPS=()
+STEP=0
+STEPS=5   # the base ones; each tool in TOOLS adds one
+for t in "${ALL_TOOLS[@]}"; do if has_tool "$t"; then STEPS=$((STEPS+1)); fi; done
 
 # Each step runs in a subshell so one failure doesn't stop the rest.
 run_step() {
-  local name="$1"; shift
-  heading "$name"
+  local name="$1" start=$SECONDS; shift
+  STEP=$((STEP+1))
+  rule "$name" "$STEP/$STEPS"
   # not `( ... ) || rc=$?`: bash ignores set -e inside anything on the left of ||
   set +e
   ( set -Eeuo pipefail; "$@" )
@@ -124,6 +143,8 @@ run_step() {
   if (( rc != 0 )); then
     warn "$name did not finish (exit $rc). The rest continues; run the script again later."
     FAILED_STEPS+=("$name")
+  else
+    note "took $(duration $((SECONDS - start)))"
   fi
 }
 
@@ -522,6 +543,23 @@ docker_install() {
   fi
   if systemd_running; then sudo systemctl enable --now docker >/dev/null 2>&1 || true; fi
   ok "$(docker --version)"
+
+  # lazydocker (names its files x86_64 where everyone else says amd64)
+  local tag current="" file base tmp sha
+  tag="$(gh_latest_tag jesseduffield/lazydocker)"
+  have lazydocker && current="v$(lazydocker --version | awk '/^Version/ {print $2}')"
+  if [[ "$current" == "$tag" ]]; then ok "lazydocker $tag (already latest)"
+  else
+    file="lazydocker_${tag#v}_Linux_${ARCH/amd64/x86_64}.tar.gz"
+    base="https://github.com/jesseduffield/lazydocker/releases/download/$tag"
+    tmp="$(mktemp -d)"
+    sha="$(curl -fsSL "$base/checksums.txt" | awk -v f="$file" '$2 == f { print $1 }')"
+    fetch_verified "$base/$file" "$tmp/$file" "$sha"
+    tar -xzf "$tmp/$file" -C "$tmp" lazydocker
+    sudo install -m 0755 "$tmp/lazydocker" /usr/local/bin/lazydocker
+    rm -rf "$tmp"
+    ok "lazydocker $tag"
+  fi
 }
 docker_check() {
   check_cmd "docker" docker
@@ -536,6 +574,7 @@ docker_check() {
   if docker info >/dev/null 2>&1; then report PASS "docker daemon" "running, usable without sudo"
   else report FAIL "docker daemon" "not reachable; try: sudo systemctl start docker"
   fi
+  check_cmd "lazydocker" lazydocker --version
 }
 
 k8s_install() {
@@ -732,6 +771,7 @@ echo
 info "That is everything. Installing now; this takes a while and needs no input."
 
 # --- steps ---
+INSTALL_START=$SECONDS
 run_step "WSL: systemd"      systemd_install
 run_step "Base system (apt)" apt_install
 skipped=()
@@ -742,6 +782,8 @@ run_step "Git config"         git_install
 run_step "SSH"                ssh_install
 run_step "Shell config (zsh)" shell_install
 if (( ${#skipped[@]} )); then echo; note "not in TOOLS, skipped: ${skipped[*]}"; fi
+
+INSTALL_TIME="$(duration $((SECONDS - INSTALL_START)))"
 
 # The steps ran in subshells, so work this out here.
 NEEDS_RESTART=0
@@ -780,12 +822,12 @@ if has_tool gh && have gh && ! gh auth status >/dev/null 2>&1; then
 fi
 
 # --- summary ---
-echo
+rule "Summary"
 if (( ${#FAILED_STEPS[@]} )); then
   warn "These steps did not finish: ${FAILED_STEPS[*]}"
   warn "Fix the cause shown above (often a network hiccup) and run the script again."
 else
-  ok "All steps finished."
+  ok "All $STEPS steps finished in $INSTALL_TIME."
 fi
 if (( NEEDS_RESTART )); then
   echo
