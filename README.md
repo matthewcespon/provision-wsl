@@ -175,6 +175,7 @@ Turning it off doesn't uninstall anything you already have.
 
 - `provision.sh`: does the setup, and checks it with `--check`
 - `config.sh`: what to install
+- `misc/`: optional extras to run afterwards, see [misc/README.md](misc/README.md)
 
 ## Upgrading from v1
 
