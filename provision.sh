@@ -221,11 +221,15 @@ write_block() {
   rm -f "$tmp"
 }
 
+# curl, but tries again if the network hiccups.
+fetch() { curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 "$@"; }
+apt_get() { sudo apt-get -o Acquire::Retries=3 "$@"; }
+
 # Download a file and check its sha256.
 fetch_verified() {
   local url="$1" out="$2" sha="$3"
   [[ -n "$sha" ]] || { warn "no checksum found for $url"; return 1; }
-  curl -fsSL "$url" -o "$out"
+  fetch "$url" -o "$out"
   echo "$sha  $out" | sha256sum --check --status || { warn "checksum mismatch for $url"; return 1; }
 }
 
@@ -233,14 +237,14 @@ fetch_verified() {
 run_installer() {
   local url="$1" tmp rc=0; shift
   tmp="$(mktemp)"
-  curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  fetch --proto '=https' --tlsv1.2 "$url" -o "$tmp" || { rm -f "$tmp"; return 1; }
   bash "$tmp" "$@" || rc=$?
   rm -f "$tmp"
   return "$rc"
 }
 
 # gh_latest_tag derailed/k9s -> v0.50.1
-gh_latest_tag() { curl -fsSL "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name; }
+gh_latest_tag() { fetch "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name; }
 
 # ===========================================================================
 # Base: always set up
@@ -289,13 +293,13 @@ systemd_check() {
 }
 
 apt_install() {
-  sudo apt-get update -y
-  sudo apt-get upgrade -y
+  apt_get update -y
+  apt_get upgrade -y
   local available=() missing=() p
   for p in "${APT[@]}"; do
     if apt-cache show "$p" >/dev/null 2>&1; then available+=("$p"); else missing+=("$p"); fi
   done
-  sudo apt-get install -y --no-install-recommends "${available[@]}"
+  apt_get install -y --no-install-recommends "${available[@]}"
   ok "apt packages installed (${#available[@]})"
   if (( ${#missing[@]} )); then note "not available in this Ubuntu release, skipped: ${missing[*]}"; fi
 
@@ -386,7 +390,7 @@ ssh_install() {
   # Host keys from GitHub's API (works when port 22 is blocked), keyscan as backup
   if ! ssh-keygen -F github.com >/dev/null 2>&1; then
     local keys
-    keys="$(curl -fsSL https://api.github.com/meta 2>/dev/null | jq -r '.ssh_keys[]? | "github.com " + .' 2>/dev/null || true)"
+    keys="$(fetch https://api.github.com/meta 2>/dev/null | jq -r '.ssh_keys[]? | "github.com " + .' 2>/dev/null || true)"
     [[ -n "$keys" ]] || keys="$(ssh-keyscan -T 10 github.com 2>/dev/null || true)"
     if [[ -n "$keys" ]]; then
       printf '%s\n' "$keys" >> "$HOME/.ssh/known_hosts"
@@ -513,7 +517,7 @@ ohmyposh_install() {
   fi
   mkdir -p "$HOME/.config/ohmyposh"
   if [[ ! -f "$HOME/.config/ohmyposh/theme.omp.json" ]]; then
-    curl -fsSL "$POSH_THEME_URL" -o "$HOME/.config/ohmyposh/theme.omp.json"
+    fetch "$POSH_THEME_URL" -o "$HOME/.config/ohmyposh/theme.omp.json"
   fi
   ok "oh-my-posh $(oh-my-posh version) (theme: ~/.config/ohmyposh/theme.omp.json)"
 }
@@ -564,12 +568,12 @@ node_check() {
 
 go_install() {
   local latest current="" file tmp sha
-  latest="$(curl -fsSL 'https://go.dev/VERSION?m=text' | sed -n 1p)"
+  latest="$(fetch 'https://go.dev/VERSION?m=text' | sed -n 1p)"
   [[ -x /usr/local/go/bin/go ]] && current="$(/usr/local/go/bin/go version | awk '{print $3}')"
   if [[ "$current" == "$latest" ]]; then ok "Go ${latest#go} (already latest)"; return; fi
   file="${latest}.linux-${ARCH}.tar.gz"
   tmp="$(mktemp -d)"
-  sha="$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r --arg f "$file" '.[].files[] | select(.filename == $f) | .sha256')"
+  sha="$(fetch 'https://go.dev/dl/?mode=json' | jq -r --arg f "$file" '.[].files[] | select(.filename == $f) | .sha256')"
   fetch_verified "https://go.dev/dl/$file" "$tmp/$file" "$sha"
   sudo rm -rf /usr/local/go
   sudo tar -C /usr/local -xzf "$tmp/$file"
@@ -583,16 +587,16 @@ docker_install() {
     local repo="https://download.docker.com/linux/ubuntu"
     if curl -fsI "$repo/dists/$VERSION_CODENAME/Release" >/dev/null 2>&1; then
       sudo install -m 0755 -d /etc/apt/keyrings
-      sudo curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/docker.asc
+      fetch "$repo/gpg" | sudo tee /etc/apt/keyrings/docker.asc >/dev/null
       sudo chmod a+r /etc/apt/keyrings/docker.asc
       echo "deb [arch=$ARCH signed-by=/etc/apt/keyrings/docker.asc] $repo $VERSION_CODENAME stable" \
         | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-      sudo apt-get update -y
-      sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      apt_get update -y
+      apt_get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
       note "Docker from Docker's own repository"
     else
       note "Docker's repository has no '$VERSION_CODENAME' yet; using Ubuntu's docker.io package"
-      sudo apt-get install -y docker.io docker-buildx docker-compose-v2
+      apt_get install -y docker.io docker-buildx docker-compose-v2
     fi
   fi
   if ! docker_group_listed; then
@@ -611,7 +615,7 @@ docker_install() {
     file="lazydocker_${tag#v}_Linux_${ARCH/amd64/x86_64}.tar.gz"
     base="https://github.com/jesseduffield/lazydocker/releases/download/$tag"
     tmp="$(mktemp -d)"
-    sha="$(curl -fsSL "$base/checksums.txt" | awk -v f="$file" '$2 == f { print $1 }')"
+    sha="$(fetch "$base/checksums.txt" | awk -v f="$file" '$2 == f { print $1 }')"
     fetch_verified "$base/$file" "$tmp/$file" "$sha"
     tar -xzf "$tmp/$file" -C "$tmp" lazydocker
     sudo install -m 0755 "$tmp/lazydocker" /usr/local/bin/lazydocker
@@ -639,13 +643,13 @@ k8s_install() {
   local latest current="" url tmp tag file base sha
 
   # kubectl
-  latest="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+  latest="$(fetch https://dl.k8s.io/release/stable.txt)"
   have kubectl && current="$(kubectl version --client -o json 2>/dev/null | jq -r .clientVersion.gitVersion)"
   if [[ "$current" == "$latest" ]]; then ok "kubectl $latest (already latest)"
   else
     url="https://dl.k8s.io/release/$latest/bin/linux/$ARCH/kubectl"
     tmp="$(mktemp -d)"
-    fetch_verified "$url" "$tmp/kubectl" "$(curl -fsSL "$url.sha256")"
+    fetch_verified "$url" "$tmp/kubectl" "$(fetch "$url.sha256")"
     sudo install -m 0755 "$tmp/kubectl" /usr/local/bin/kubectl
     rm -rf "$tmp"
     ok "kubectl $latest"
@@ -659,17 +663,17 @@ k8s_install() {
     file="k9s_linux_${ARCH}.deb"
     base="https://github.com/derailed/k9s/releases/download/$tag"
     tmp="$(mktemp -d)"
-    sha="$(curl -fsSL "$base/checksums.sha256" | awk -v f="$file" '$2 == f { print $1 }')"
+    sha="$(fetch "$base/checksums.sha256" | awk -v f="$file" '$2 == f { print $1 }')"
     fetch_verified "$base/$file" "$tmp/$file" "$sha"
     chmod 755 "$tmp"; chmod 644 "$tmp/$file"   # so apt's _apt user can read it
-    sudo apt-get install -y "$tmp/$file"
+    apt_get install -y "$tmp/$file"
     rm -rf "$tmp"
     ok "k9s $tag"
   fi
 
   # minikube (no version file, so compare against the latest binary's hash)
   url="https://storage.googleapis.com/minikube/releases/latest/minikube-linux-$ARCH"
-  sha="$(curl -fsSL "$url.sha256")"
+  sha="$(fetch "$url.sha256")"
   if have minikube && echo "$sha  $(command -v minikube)" | sha256sum --check --status; then
     ok "minikube $(minikube version --short) (already latest)"
   else
@@ -704,12 +708,12 @@ gh_install() {
   local list=/etc/apt/sources.list.d/github-cli.list
   if [[ ! -f "$list" ]]; then
     sudo install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee "$key" >/dev/null
+    fetch https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee "$key" >/dev/null
     sudo chmod go+r "$key"
     echo "deb [arch=$ARCH signed-by=$key] https://cli.github.com/packages stable main" | sudo tee "$list" >/dev/null
-    sudo apt-get update -y
+    apt_get update -y
   fi
-  sudo apt-get install -y gh
+  apt_get install -y gh
   ok "$(gh --version | head -n1)"
 }
 gh_check() {
