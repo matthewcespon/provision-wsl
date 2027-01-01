@@ -41,7 +41,7 @@ It asks a few things up front:
 - whether to create an SSH key, and a passphrase for it
 
 After that it runs on its own. It takes a while, mostly downloads. The full
-output goes to `~/.cache/provision.log`, and if a step fails you see the end of
+output goes to `~/.cache/provision.log` (older runs are `.1` to `.4`), and if a step fails you see the end of
 it. To watch everything instead, run `bash provision.sh --verbose`. At the end it
 shows your public key and offers to open GitHub's "add SSH key" page, then
 offers to log you in to the GitHub CLI.
@@ -67,7 +67,18 @@ inside one. `q` quits.
 
 You can run `provision.sh` again any time. Anything already installed gets
 skipped or updated, and if a step fails (usually a network blip), the other
-steps still run. Running it again usually fixes the failed step.
+steps still run. Running it again usually fixes the failed step, or run only
+that one:
+
+```bash
+bash provision.sh --only docker          # one step
+bash provision.sh --only docker,go       # a few
+bash provision.sh --check --only docker  # check only that
+```
+
+The names are the ones in `TOOLS`, plus `systemd`, `apt`, `git`, `ssh` and
+`shell`. It also works for tools that are turned off in `config.sh`.
+`bash provision.sh --help` lists all the options.
 
 ## What it installs
 
