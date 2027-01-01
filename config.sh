@@ -23,6 +23,13 @@ APT=(
   postgresql-client
 )
 
+BANNER="$(cat <<'EOF'
+  ┌─┐┬─┐┌─┐┬  ┬┬┌─┐┬┌─┐┌┐┌
+  ├─┘├┬┘│ │└┐┌┘│└─┐││ ││││
+  ┴  ┴└─└─┘ └┘ ┴└─┘┴└─┘┘└┘
+EOF
+)"
+
 # Fill these in to skip the questions. Left empty, you're asked (with your
 # current git config as the default).
 GIT_NAME=""

@@ -40,7 +40,9 @@ It asks a few things up front:
 - git name and email (press Enter to keep what's already set)
 - whether to create an SSH key, and a passphrase for it
 
-After that it runs on its own. It takes a while, mostly downloads. At the end it
+After that it runs on its own. It takes a while, mostly downloads. The full
+output goes to `~/.cache/provision.log`, and if a step fails you see the end of
+it. To watch everything instead, run `bash provision.sh --verbose`. At the end it
 shows your public key and offers to open GitHub's "add SSH key" page, then
 offers to log you in to the GitHub CLI.
 
@@ -143,7 +145,7 @@ the script and lists the valid names. An empty list, `TOOLS=()`, installs
 only the base system: apt packages, shell, git and SSH setup.
 
 The rest of `config.sh` is the apt package list, the Python version, where
-your code folder and SSH key go, and your git name and email. Fill those last
+your code folder and SSH key go, the banner, and your git name and email. Fill those last
 two in and the script stops asking for them.
 
 For changes on one machine only, create `config.local.sh` next to it. It's

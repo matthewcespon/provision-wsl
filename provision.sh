@@ -3,6 +3,7 @@
 # Sets up a fresh Ubuntu on WSL for dev work, or checks an existing setup.
 #
 #   bash provision.sh           install or update everything
+#   bash provision.sh --verbose same, but show all the output as it runs
 #   bash provision.sh --check   check the setup, change nothing
 #
 # What gets installed is set in config.sh. Safe to rerun.
@@ -12,11 +13,13 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER="${USER:-$(id -un)}"   # unset in some containers
 
+VERBOSE=0
 case "${1:-}" in
   "")        MODE=install ;;
+  --verbose) MODE=install; VERBOSE=1 ;;
   --check)   MODE=check ;;
-  -h|--help) echo "usage: bash provision.sh [--check]"; exit 0 ;;
-  *)         echo "unknown option: $1 (usage: bash provision.sh [--check])" >&2; exit 2 ;;
+  -h|--help) echo "usage: bash provision.sh [--verbose | --check]"; exit 0 ;;
+  *)         echo "unknown option: $1 (usage: bash provision.sh [--verbose | --check])" >&2; exit 2 ;;
 esac
 
 # --- config ---
@@ -50,15 +53,23 @@ has_tool() { [[ " ${TOOLS[*]} " == *" $1 "* ]]; }
 if [[ -t 1 ]]; then
   C_BLUE=$'\e[34m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_RED=$'\e[31m'
   C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'; C_OFF=$'\e[0m'
+  CLEAR_LINE=$'\r\e[K'
 else
-  C_BLUE=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""; C_BOLD=""; C_OFF=""
+  C_BLUE=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""; C_BOLD=""; C_OFF=""; CLEAR_LINE=""
 fi
 
 have()    { command -v "$1" >/dev/null 2>&1; }
 info()    { printf '%s==>%s %s\n' "$C_BLUE" "$C_OFF" "$*"; }
-ok()      { printf '%s  ok%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
-note()    { printf '%s  ..%s %s\n' "$C_DIM" "$C_OFF" "$*"; }
-warn()    { printf '%s  !!%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
+ok()      { say "$C_GREEN✓$C_OFF" "$*"; }
+note()    { say "$C_DIM·$C_OFF" "$*"; }
+warn()    { say "$C_YELLOW!$C_OFF" "$*" >&2; }
+
+# During a step normal output goes to the log, and fd 3 is the screen.
+IN_STEP=0
+say() {
+  if (( IN_STEP )); then printf '%s  %s %s\n' "$CLEAR_LINE" "$1" "$2" >&3; fi
+  printf '  %s %s\n' "$1" "$2"
+}
 heading() { printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_OFF"; }
 
 # Title in a line across the terminal:  rule "Docker" "6/12"  ->  ── 6/12  Docker ─────
@@ -78,14 +89,20 @@ duration() { if (( $1 < 60 )); then echo "${1}s"; else echo "$(( $1 / 60 ))m $((
 
 # --check results: report PASS|WARN|FAIL label [detail]
 PASSES=0; WARNS=0; FAILS=0
+FAIL_LINES=(); WARN_LINES=()   # repeated at the end
 report() {
-  local color
+  local color line
   case "$1" in
     PASS) color=$C_GREEN;  PASSES=$((PASSES+1)) ;;
     WARN) color=$C_YELLOW; WARNS=$((WARNS+1)) ;;
     FAIL) color=$C_RED;    FAILS=$((FAILS+1)) ;;
   esac
-  printf '  %s%s%s  %-24s %s\n' "$color" "$1" "$C_OFF" "$2" "${3:-}"
+  line="$(printf '  %s%s%s  %-24s %s' "$color" "$1" "$C_OFF" "$2" "${3:-}")"
+  echo "$line"
+  case "$1" in
+    FAIL) FAIL_LINES+=("$line") ;;
+    WARN) WARN_LINES+=("$line") ;;
+  esac
 }
 
 # First version-looking number in a command's output.
@@ -130,15 +147,56 @@ STEP=0
 STEPS=5   # the base ones; each tool in TOOLS adds one
 for t in "${ALL_TOOLS[@]}"; do if has_tool "$t"; then STEPS=$((STEPS+1)); fi; done
 
-# Each step runs in a subshell so one failure doesn't stop the rest.
+LOG="$HOME/.cache/provision.log"
+SPINNER_PID=""
+
+# "⠹ installing...  14s" on the current line until stop_spinner.
+start_spinner() {
+  [[ -t 1 ]] || return 0
+  printf '\e[?25l'   # hide the cursor
+  (
+    trap '' INT
+    trap 'exit 0' TERM
+    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏); i=0; start=$SECONDS
+    while kill -0 "$$" 2>/dev/null; do
+      printf '\r  %s%s%s installing...  %s%s%s\e[K' "$C_BLUE" "${frames[i++ % 10]}" "$C_OFF" \
+        "$C_DIM" "$(duration $((SECONDS - start)))" "$C_OFF"
+      sleep 0.1
+    done
+  ) 2>/dev/null &
+  SPINNER_PID=$!
+}
+stop_spinner() {
+  [[ -n "$SPINNER_PID" ]] || return 0
+  kill "$SPINNER_PID" 2>/dev/null || true
+  wait "$SPINNER_PID" 2>/dev/null || true
+  SPINNER_PID=""
+  printf '%s\e[?25h' "$CLEAR_LINE"
+}
+
+# Each step runs in a subshell so one failure doesn't stop the rest. The full
+# output goes to $LOG, the screen only gets ok/note/warn (unless --verbose).
 run_step() {
-  local name="$1" start=$SECONDS; shift
+  local name="$1" start=$SECONDS rc log_from; shift
   STEP=$((STEP+1))
   rule "$name" "$STEP/$STEPS"
   # not `( ... ) || rc=$?`: bash ignores set -e inside anything on the left of ||
   set +e
-  ( set -Eeuo pipefail; "$@" )
-  local rc=$?
+  if (( VERBOSE )); then
+    ( set -Eeuo pipefail; "$@" )
+    rc=$?
+  else
+    printf '\n=== %s\n' "$name" >> "$LOG"
+    log_from=$(( $(wc -l < "$LOG") + 1 ))
+    start_spinner
+    ( IN_STEP=1; set -Eeuo pipefail; "$@" ) 3>&1 >> "$LOG" 2>&1
+    rc=$?
+    stop_spinner
+    if (( rc != 0 )); then
+      echo "  last lines of the output:"
+      tail -n "+$log_from" "$LOG" | sed 's/\r$//; s/.*\r//' | tail -n 20 | sed 's/^/    /'
+    fi
+  fi
   set -e
   if (( rc != 0 )); then
     warn "$name did not finish (exit $rc). The rest continues; run the script again later."
@@ -687,6 +745,11 @@ if [[ "$MODE" == check ]]; then
 
   echo
   if (( ${#skipped[@]} )); then note "not in TOOLS, not checked: ${skipped[*]}"; fi
+  if (( FAILS + WARNS )); then
+    rule "Needs attention"
+    printf '%s\n' "${FAIL_LINES[@]}" "${WARN_LINES[@]}" | sed '/^$/d'
+    echo
+  fi
   printf '%s%d passed%s, %s%d warnings%s, %s%d failed%s\n' \
     "$C_GREEN" "$PASSES" "$C_OFF" "$C_YELLOW" "$WARNS" "$C_OFF" "$C_RED" "$FAILS" "$C_OFF"
   if (( FAILS )); then echo "Rerun provision.sh to fix most failures, then check again."; exit 1; fi
@@ -714,13 +777,14 @@ export DEBIAN_FRONTEND=noninteractive
 mkdir -p "$HOME/.local/bin"
 
 # --- questions ---
-printf '%sWSL provisioning for %s (%s, %s)%s\n\n' "$C_BOLD" "$USER" "$PRETTY_NAME" "$ARCH" "$C_OFF"
+if [[ -n "${BANNER:-}" ]]; then printf '\n%s%s%s\n' "$C_BLUE" "$BANNER" "$C_OFF"; fi
+printf '\n  %s%s%s · %s · %s\n\n' "$C_BOLD" "$USER" "$C_OFF" "$PRETTY_NAME" "$ARCH"
 
 info "sudo password (asked once, kept alive while the script runs)"
 sudo -v
 ( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) 2>/dev/null &
 SUDO_KEEPALIVE_PID=$!
-trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
+trap 'stop_spinner; kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
 
 ask() {  # ask "Prompt" "default" -> echoes the answer
   local prompt="$1" def="${2:-}" ans
@@ -771,6 +835,11 @@ echo
 info "That is everything. Installing now; this takes a while and needs no input."
 
 # --- steps ---
+if (( ! VERBOSE )); then
+  mkdir -p "${LOG%/*}"
+  date > "$LOG"
+  note "full output: $(tilde "$LOG")"
+fi
 INSTALL_START=$SECONDS
 run_step "WSL: systemd"      systemd_install
 run_step "Base system (apt)" apt_install
@@ -826,6 +895,7 @@ rule "Summary"
 if (( ${#FAILED_STEPS[@]} )); then
   warn "These steps did not finish: ${FAILED_STEPS[*]}"
   warn "Fix the cause shown above (often a network hiccup) and run the script again."
+  if (( ! VERBOSE )); then warn "Full output: $(tilde "$LOG")"; fi
 else
   ok "All $STEPS steps finished in $INSTALL_TIME."
 fi
