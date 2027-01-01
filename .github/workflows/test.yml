@@ -1,0 +1,66 @@
+# Runs provision.sh on a clean Ubuntu, so breakage shows up here and not on a
+# new dev's laptop.
+name: test
+
+on:
+  push:
+  schedule:
+    - cron: "0 6 * * 1"   # Mondays, in case a download link changed
+  workflow_dispatch:       # adds a "Run workflow" button
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck --severity=warning provision.sh config.sh misc/*.sh
+
+  install:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # WSL's Ubuntu comes with these, the container doesn't. The SSH key and
+      # git name are there so the script has fewer questions to ask.
+      - name: Set up a user like a fresh WSL install
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y sudo curl python3 openssh-client
+          useradd --create-home --shell /bin/bash dev
+          echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev
+          cp -r . /home/dev/repo
+          printf 'GIT_NAME="Test"\nGIT_EMAIL="test@example.com"\n' > /home/dev/repo/config.local.sh
+          chown -R dev: /home/dev/repo
+          su - dev -c "ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519"
+
+      # The answers: don't open GitHub, skip adding the key, don't log in to gh.
+      - name: Install
+        run: |
+          printf 'n\ns\nn\n' | su - dev -c 'bash repo/provision.sh' 2>&1 | tee /tmp/install.txt
+          ! grep 'did not finish' /tmp/install.txt
+
+      - name: Install again (should be safe to rerun)
+        run: |
+          printf 'n\ns\nn\n' | su - dev -c 'bash repo/provision.sh --verbose' 2>&1 | tee /tmp/again.txt
+          ! grep 'did not finish' /tmp/again.txt
+
+      # A container has no systemd, so no Docker daemon, and the key isn't on GitHub.
+      - name: Check
+        run: |
+          su - dev -c 'bash repo/provision.sh --check' | tee /tmp/check.txt || true
+          sed '/Needs attention/,$d' /tmp/check.txt | grep '^  FAIL' \
+            | grep -vE '^  FAIL  (systemd|docker daemon|GitHub SSH) ' > /tmp/unexpected.txt || true
+          grep -q ' passed, ' /tmp/check.txt   # it got to the end
+          if [ -s /tmp/unexpected.txt ]; then echo "Unexpected failures:"; cat /tmp/unexpected.txt; exit 1; fi
+
+      - name: Show the full log
+        if: failure()
+        run: cat /home/dev/.cache/provision.log || true
