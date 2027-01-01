@@ -17,6 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: shellcheck --severity=warning provision.sh config.sh misc/*.sh
+      - name: Release tag matches VERSION in provision.sh
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$(bash provision.sh --version)" = "provision.sh ${GITHUB_REF_NAME#v}"
 
   install:
     runs-on: ubuntu-latest

@@ -11,6 +11,8 @@
 
 set -uo pipefail
 
+VERSION=4.0.0   # same as the release tag
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER="${USER:-$(id -un)}"   # unset in some containers
 
@@ -22,6 +24,7 @@ usage: bash provision.sh [options]
   --only NAME,NAME   just these steps, e.g. --only docker,go
   --verbose          show all the output instead of a spinner
   --check            check the setup, change nothing
+  --version          print the version
   --help             this text
 EOF
 }
@@ -36,6 +39,7 @@ while (( $# )); do
     --only)    IFS=, read -ra ONLY <<<"${2:-}"
                (( ${#ONLY[@]} )) || { echo "--only needs a name, e.g. --only docker" >&2; exit 2; }
                shift ;;
+    --version) echo "provision.sh $VERSION"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *)         echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -771,7 +775,7 @@ claude_check() { check_cmd "Claude Code" claude; }
 # --check
 # ===========================================================================
 if [[ "$MODE" == check ]]; then
-  printf '%sChecking %s%s\n' "$C_BOLD" "$USER" "$C_OFF"
+  printf '%sChecking %s%s (v%s)\n' "$C_BOLD" "$USER" "$C_OFF" "$VERSION"
   if step_on systemd; then heading "WSL";          systemd_check; fi
   if step_on apt;     then heading "apt packages"; apt_check; fi
   if step_on shell;   then heading "Shell";        shell_check; fi
@@ -821,7 +825,7 @@ mkdir -p "$HOME/.local/bin"
 
 # --- questions ---
 if [[ -n "${BANNER:-}" ]]; then printf '\n%s%s%s\n' "$C_BLUE" "$BANNER" "$C_OFF"; fi
-printf '\n  %s%s%s · %s · %s\n\n' "$C_BOLD" "$USER" "$C_OFF" "$PRETTY_NAME" "$ARCH"
+printf '\n  %s%s%s · %s · %s · v%s\n\n' "$C_BOLD" "$USER" "$C_OFF" "$PRETTY_NAME" "$ARCH" "$VERSION"
 
 info "sudo password (asked once, kept alive while the script runs)"
 sudo -v
@@ -884,7 +888,7 @@ info "That is everything. Installing now; this takes a while and needs no input.
 # --- steps ---
 if (( ! VERBOSE )); then
   mkdir -p "${LOG%/*}"
-  date > "$LOG"
+  echo "provision.sh $VERSION, $(date)" > "$LOG"
   note "full output: $(tilde "$LOG")"
 fi
 INSTALL_START=$SECONDS
