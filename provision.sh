@@ -5,6 +5,7 @@
 #   bash provision.sh           install or update everything
 #   bash provision.sh --verbose same, but show all the output as it runs
 #   bash provision.sh --check   check the setup, change nothing
+#   bash provision.sh --only docker,go     just these steps (works with --check)
 #
 # What gets installed is set in config.sh. Safe to rerun.
 
@@ -13,14 +14,33 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER="${USER:-$(id -un)}"   # unset in some containers
 
+usage() {
+  cat <<'EOF'
+usage: bash provision.sh [options]
+
+  (no options)       install or update everything in config.sh
+  --only NAME,NAME   just these steps, e.g. --only docker,go
+  --verbose          show all the output instead of a spinner
+  --check            check the setup, change nothing
+  --help             this text
+EOF
+}
+
+MODE=install
 VERBOSE=0
-case "${1:-}" in
-  "")        MODE=install ;;
-  --verbose) MODE=install; VERBOSE=1 ;;
-  --check)   MODE=check ;;
-  -h|--help) echo "usage: bash provision.sh [--verbose | --check]"; exit 0 ;;
-  *)         echo "unknown option: $1 (usage: bash provision.sh [--verbose | --check])" >&2; exit 2 ;;
-esac
+ONLY=()
+while (( $# )); do
+  case "$1" in
+    --verbose) VERBOSE=1 ;;
+    --check)   MODE=check ;;
+    --only)    IFS=, read -ra ONLY <<<"${2:-}"
+               (( ${#ONLY[@]} )) || { echo "--only needs a name, e.g. --only docker" >&2; exit 2; }
+               shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)         echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
 
 # --- config ---
 # shellcheck source=config.sh
@@ -48,6 +68,21 @@ for t in "${TOOLS[@]}"; do
   fi
 done
 has_tool() { [[ " ${TOOLS[*]} " == *" $1 "* ]]; }
+
+# The steps that always run, unless --only leaves them out.
+BASE=(systemd apt git ssh shell)
+for t in "${ONLY[@]}"; do
+  if [[ " ${BASE[*]} ${ALL_TOOLS[*]} " != *" $t "* ]]; then
+    echo "--only: unknown step '$t' (known: ${BASE[*]} ${ALL_TOOLS[*]})" >&2
+    exit 2
+  fi
+done
+# Does this step run? --only wins over TOOLS, so you can add k8s just once.
+step_on() {
+  if (( ${#ONLY[@]} )); then [[ " ${ONLY[*]} " == *" $1 "* ]]
+  else [[ " ${BASE[*]} " == *" $1 "* ]] || has_tool "$1"
+  fi
+}
 
 # --- output ---
 if [[ -t 1 ]]; then
@@ -144,8 +179,8 @@ github_ssh_ok() { local out; out="$(ssh -T "$@" git@github.com 2>&1 || true)"; [
 # --- install helpers ---
 FAILED_STEPS=()
 STEP=0
-STEPS=5   # the base ones; each tool in TOOLS adds one
-for t in "${ALL_TOOLS[@]}"; do if has_tool "$t"; then STEPS=$((STEPS+1)); fi; done
+STEPS=0
+for t in "${BASE[@]}" "${ALL_TOOLS[@]}"; do if step_on "$t"; then STEPS=$((STEPS+1)); fi; done
 
 LOG="$HOME/.cache/provision.log"
 SPINNER_PID=""
@@ -683,18 +718,18 @@ k8s_install() {
     rm -rf "$tmp"
     ok "minikube $(minikube version --short)"
   fi
-  if has_tool docker; then
+  if have docker; then
     minikube config set driver docker >/dev/null
     note "minikube driver set to docker (start a cluster with: minikube start)"
   else
-    note "docker isn't in TOOLS; choose a minikube driver yourself"
+    note "docker isn't installed; choose a minikube driver yourself"
   fi
 }
 k8s_check() {
   check_cmd "kubectl" kubectl version --client
   check_cmd "k9s" k9s version --short
   check_cmd "minikube" minikube version --short
-  if have minikube && has_tool docker; then
+  if have minikube && have docker; then
     local drv; drv="$(minikube config get driver 2>/dev/null)"
     if [[ "$drv" == "docker" ]]; then report PASS "minikube driver" "docker"
     else report WARN "minikube driver" "is '${drv:-unset}'; run: minikube config set driver docker"
@@ -737,18 +772,18 @@ claude_check() { check_cmd "Claude Code" claude; }
 # ===========================================================================
 if [[ "$MODE" == check ]]; then
   printf '%sChecking %s%s\n' "$C_BOLD" "$USER" "$C_OFF"
-  heading "WSL";          systemd_check
-  heading "apt packages"; apt_check
-  heading "Shell";        shell_check
+  if step_on systemd; then heading "WSL";          systemd_check; fi
+  if step_on apt;     then heading "apt packages"; apt_check; fi
+  if step_on shell;   then heading "Shell";        shell_check; fi
   skipped=()
   for t in "${ALL_TOOLS[@]}"; do
-    if has_tool "$t"; then heading "${TITLE[$t]}"; "${t}_check"; else skipped+=("$t"); fi
+    if step_on "$t"; then heading "${TITLE[$t]}"; "${t}_check"; else skipped+=("$t"); fi
   done
-  heading "Git";          git_check
-  heading "SSH";          ssh_check
+  if step_on git;     then heading "Git";          git_check; fi
+  if step_on ssh;     then heading "SSH";          ssh_check; fi
 
   echo
-  if (( ${#skipped[@]} )); then note "not in TOOLS, not checked: ${skipped[*]}"; fi
+  if (( ${#skipped[@]} && ! ${#ONLY[@]} )); then note "not in TOOLS, not checked: ${skipped[*]}"; fi
   if (( FAILS + WARNS )); then
     rule "Needs attention"
     printf '%s\n' "${FAIL_LINES[@]}" "${WARN_LINES[@]}" | sed '/^$/d'
@@ -777,6 +812,10 @@ ARCH="$(dpkg --print-architecture)"   # amd64 or arm64
 case "$ARCH" in amd64|arm64) ;; *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;; esac
 # shellcheck disable=SC1091
 . /etc/os-release
+if ! step_on apt && ! { have curl && have jq; }; then
+  echo "curl and jq are missing. Run the full script once first, or add apt: --only apt,${ONLY[0]}" >&2
+  exit 1
+fi
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p "$HOME/.local/bin"
 
@@ -803,7 +842,9 @@ ask_yes() {  # ask_yes "Prompt" "Y|N"
 }
 email_ok() { [[ "$1" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]]; }
 
-if [[ -n "$GIT_NAME" && -n "$GIT_EMAIL" ]]; then
+if ! step_on git && ! step_on ssh; then
+  :   # nothing needs it
+elif [[ -n "$GIT_NAME" && -n "$GIT_EMAIL" ]]; then
   email_ok "$GIT_EMAIL" || { echo "config.sh: GIT_EMAIL doesn't look like an email: $GIT_EMAIL" >&2; exit 1; }
   info "Git identity from config: $GIT_NAME <$GIT_EMAIL>"
 else
@@ -817,7 +858,9 @@ fi
 
 MAKE_SSH_KEY=0
 SSH_PASSPHRASE=""
-if [[ -f "$SSH_KEY" ]]; then
+if ! step_on ssh; then
+  :
+elif [[ -f "$SSH_KEY" ]]; then
   info "SSH key: $(tilde "$SSH_KEY") already exists, keeping it"
 else
   echo
@@ -845,27 +888,27 @@ if (( ! VERBOSE )); then
   note "full output: $(tilde "$LOG")"
 fi
 INSTALL_START=$SECONDS
-run_step "WSL: systemd"      systemd_install
-run_step "Base system (apt)" apt_install
+if step_on systemd; then run_step "WSL: systemd"      systemd_install; fi
+if step_on apt;     then run_step "Base system (apt)" apt_install; fi
 skipped=()
 for t in "${ALL_TOOLS[@]}"; do
-  if has_tool "$t"; then run_step "${TITLE[$t]}" "${t}_install"; else skipped+=("$t"); fi
+  if step_on "$t"; then run_step "${TITLE[$t]}" "${t}_install"; else skipped+=("$t"); fi
 done
-run_step "Git config"         git_install
-run_step "SSH"                ssh_install
-run_step "Shell config (zsh)" shell_install
-if (( ${#skipped[@]} )); then echo; note "not in TOOLS, skipped: ${skipped[*]}"; fi
+if step_on git;   then run_step "Git config"         git_install; fi
+if step_on ssh;   then run_step "SSH"                ssh_install; fi
+if step_on shell; then run_step "Shell config (zsh)" shell_install; fi
+if (( ${#skipped[@]} && ! ${#ONLY[@]} )); then echo; note "not in TOOLS, skipped: ${skipped[*]}"; fi
 
 INSTALL_TIME="$(duration $((SECONDS - INSTALL_START)))"
 
 # The steps ran in subshells, so work this out here.
 NEEDS_RESTART=0
 systemd_running || NEEDS_RESTART=1
-if has_tool docker && have docker && ! docker_group_active; then NEEDS_RESTART=1; fi
+if have docker && docker_group_listed && ! docker_group_active; then NEEDS_RESTART=1; fi
 if [[ "$(login_shell)" == "$(command -v zsh)" && "${SHELL:-}" != *zsh ]]; then NEEDS_RESTART=1; fi
 
 # --- add the ssh key to github ---
-if [[ -f "$SSH_KEY.pub" ]] && ! github_ssh_ok -o BatchMode=yes -o ConnectTimeout=10; then
+if step_on ssh && [[ -f "$SSH_KEY.pub" ]] && ! github_ssh_ok -o BatchMode=yes -o ConnectTimeout=10; then
   heading "Add your SSH key to GitHub"
   echo "  Your public key (safe to share):"
   echo
@@ -885,7 +928,7 @@ if [[ -f "$SSH_KEY.pub" ]] && ! github_ssh_ok -o BatchMode=yes -o ConnectTimeout
 fi
 
 # --- gh login ---
-if has_tool gh && have gh && ! gh auth status >/dev/null 2>&1; then
+if step_on gh && have gh && ! gh auth status >/dev/null 2>&1; then
   heading "Log in to the GitHub CLI"
   if ask_yes "  Run 'gh auth login' now?" Y; then
     # the SSH key is handled above, so don't let gh upload another one
