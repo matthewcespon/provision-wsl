@@ -44,12 +44,12 @@ jobs:
       # The answers: don't open GitHub, skip adding the key, don't log in to gh.
       - name: Install
         run: |
-          printf 'n\ns\nn\n' | su - dev -c 'bash repo/provision.sh' 2>&1 | tee /tmp/install.txt
+          printf 'n\ns\nn\n' | su - dev -c 'bash repo/provision.sh --verbose' 2>&1 | tee /tmp/install.txt
           ! grep 'did not finish' /tmp/install.txt
 
       - name: Install again (should be safe to rerun)
         run: |
-          printf 'n\ns\nn\n' | su - dev -c 'bash repo/provision.sh --verbose' 2>&1 | tee /tmp/again.txt
+          printf 'n\ns\nn\n' | su - dev -c 'bash repo/provision.sh' 2>&1 | tee /tmp/again.txt
           ! grep 'did not finish' /tmp/again.txt
 
       # A container has no systemd, so no Docker daemon, and the key isn't on GitHub.
