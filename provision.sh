@@ -11,7 +11,7 @@
 
 set -uo pipefail
 
-VERSION=4.0.0   # same as the release tag
+SCRIPT_VERSION=4.0.0   # same as the release tag (plain VERSION is taken by /etc/os-release)
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER="${USER:-$(id -un)}"   # unset in some containers
@@ -39,7 +39,7 @@ while (( $# )); do
     --only)    IFS=, read -ra ONLY <<<"${2:-}"
                (( ${#ONLY[@]} )) || { echo "--only needs a name, e.g. --only docker" >&2; exit 2; }
                shift ;;
-    --version) echo "provision.sh $VERSION"; exit 0 ;;
+    --version) echo "provision.sh $SCRIPT_VERSION"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *)         echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -775,7 +775,7 @@ claude_check() { check_cmd "Claude Code" claude; }
 # --check
 # ===========================================================================
 if [[ "$MODE" == check ]]; then
-  printf '%sChecking %s%s (v%s)\n' "$C_BOLD" "$USER" "$C_OFF" "$VERSION"
+  printf '%sChecking %s%s (v%s)\n' "$C_BOLD" "$USER" "$C_OFF" "$SCRIPT_VERSION"
   if step_on systemd; then heading "WSL";          systemd_check; fi
   if step_on apt;     then heading "apt packages"; apt_check; fi
   if step_on shell;   then heading "Shell";        shell_check; fi
@@ -825,7 +825,7 @@ mkdir -p "$HOME/.local/bin"
 
 # --- questions ---
 if [[ -n "${BANNER:-}" ]]; then printf '\n%s%s%s\n' "$C_BLUE" "$BANNER" "$C_OFF"; fi
-printf '\n  %s%s%s · %s · %s · v%s\n\n' "$C_BOLD" "$USER" "$C_OFF" "$PRETTY_NAME" "$ARCH" "$VERSION"
+printf '\n  %s%s%s · %s · %s · v%s\n\n' "$C_BOLD" "$USER" "$C_OFF" "$PRETTY_NAME" "$ARCH" "$SCRIPT_VERSION"
 
 info "sudo password (asked once, kept alive while the script runs)"
 sudo -v
@@ -891,7 +891,7 @@ if (( ! VERBOSE )); then
   # keep the last 5: provision.log, then .1 (newest) to .4
   for i in 3 2 1; do if [[ -f "$LOG.$i" ]]; then mv "$LOG.$i" "$LOG.$((i+1))"; fi; done
   if [[ -f "$LOG" ]]; then mv "$LOG" "$LOG.1"; fi
-  echo "provision.sh $VERSION, $(date)" > "$LOG"
+  echo "provision.sh $SCRIPT_VERSION, $(date)" > "$LOG"
   note "full output: $(tilde "$LOG")"
 fi
 INSTALL_START=$SECONDS
@@ -951,7 +951,9 @@ if (( ${#FAILED_STEPS[@]} )); then
   warn "Fix the cause shown above (often a network hiccup) and run the script again."
   if (( ! VERBOSE )); then warn "Full output: $(tilde "$LOG")"; fi
 else
-  ok "All $STEPS steps finished in $INSTALL_TIME."
+  if (( STEPS == 1 )); then ok "Finished in $INSTALL_TIME."
+  else ok "All $STEPS steps finished in $INSTALL_TIME."
+  fi
 fi
 if (( NEEDS_RESTART )); then
   echo
