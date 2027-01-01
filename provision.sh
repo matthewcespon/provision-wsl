@@ -888,6 +888,9 @@ info "That is everything. Installing now; this takes a while and needs no input.
 # --- steps ---
 if (( ! VERBOSE )); then
   mkdir -p "${LOG%/*}"
+  # keep the last 5: provision.log, then .1 (newest) to .4
+  for i in 3 2 1; do if [[ -f "$LOG.$i" ]]; then mv "$LOG.$i" "$LOG.$((i+1))"; fi; done
+  if [[ -f "$LOG" ]]; then mv "$LOG" "$LOG.1"; fi
   echo "provision.sh $VERSION, $(date)" > "$LOG"
   note "full output: $(tilde "$LOG")"
 fi
