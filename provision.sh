@@ -11,7 +11,7 @@
 
 set -uo pipefail
 
-SCRIPT_VERSION=4.0.0   # same as the release tag (plain VERSION is taken by /etc/os-release)
+SCRIPT_VERSION=4.1.0   # same as the release tag (plain VERSION is taken by /etc/os-release)
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER="${USER:-$(id -un)}"   # unset in some containers
@@ -186,6 +186,81 @@ STEP=0
 STEPS=0
 for t in "${BASE[@]}" "${ALL_TOOLS[@]}"; do if step_on "$t"; then STEPS=$((STEPS+1)); fi; done
 
+# What a step can change, one "label<tab>value" per line. run_step compares it
+# before and after for the summary. Files give a checksum, starting with #.
+file_state() { if [[ -f "$1" ]]; then printf '%s\t#%s\n' "$(tilde "$1")" "$(cksum < "$1")"; fi; }
+cmd_state() {  # cmd_state "label" command version-args...
+  if have "$2"; then printf '%s\t%s\n' "$1" "$(version_of "${@:2}")"; fi
+}
+systemd_state() { file_state /etc/wsl.conf; }
+apt_state() {
+  dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\t${Version}\n' |
+    awk -F'\t' '$1 ~ /^ii/ { print "pkg:" $2 "\t" $3 }'
+  file_state "$HOME/.local/bin/wslview"
+}
+git_state() { file_state "$HOME/.gitconfig"; file_state "$HOME/.config/git/config"; }
+ssh_state() {
+  file_state "$SSH_KEY"; file_state "$HOME/.ssh/config"; file_state "$HOME/.ssh/known_hosts"
+}
+shell_state() {
+  file_state "$HOME/.zshrc"; file_state "$HOME/.zshenv"
+  printf 'default shell\t%s\n' "$(basename "$(login_shell)")"
+}
+ohmyposh_state() {
+  cmd_state "oh-my-posh" oh-my-posh version
+  file_state "$HOME/.config/ohmyposh/theme.omp.json"
+}
+python_state() {
+  cmd_state "uv" uv --version
+  local py; py="$(uv python find "$PYTHON_VERSION" --no-project)"
+  if [[ -n "$py" ]]; then cmd_state "Python" "$py" --version; fi
+}
+node_state() {
+  cmd_state "fnm" fnm --version
+  eval "$(fnm env --shell bash)"
+  cmd_state "Node" node --version
+  cmd_state "pnpm" pnpm --version
+}
+go_state() { cmd_state "Go" /usr/local/go/bin/go version; }
+docker_state() {
+  cmd_state "Docker" docker --version
+  cmd_state "lazydocker" lazydocker --version
+  if docker_group_listed; then printf 'docker group for %s\t#\n' "$USER"; fi
+}
+k8s_state() {
+  cmd_state "kubectl" kubectl version --client
+  cmd_state "k9s" k9s version --short
+  cmd_state "minikube" minikube version --short
+}
+gh_state() { cmd_state "GitHub CLI" gh --version; }
+claude_state() { cmd_state "Claude Code" claude --version; }
+
+state_of() { ( set +eu; "$1_state" ) 2>/dev/null || true; }
+
+CHANGES=()
+UNCHANGED=0
+# add_changes "before" "after" -> fills CHANGES, returns 1 if nothing changed
+add_changes() {
+  local label value installed=0 upgraded=0 count=${#CHANGES[@]}
+  local -A old=()
+  while IFS=$'\t' read -r label value; do
+    if [[ -n "$label" ]]; then old[$label]="$value"; fi
+  done <<<"$1"
+  while IFS=$'\t' read -r label value; do
+    if [[ -z "$label" || "${old[$label]-none}" == "$value" ]]; then continue; fi
+    case "$label:${old[$label]+had}:$value" in
+      pkg:*:had:*) upgraded=$((upgraded+1)) ;;
+      pkg:*)       installed=$((installed+1)) ;;
+      *:had:\#*)   CHANGES+=("$label updated") ;;
+      *::\#*)      CHANGES+=("$label added") ;;
+      *:had:*)     CHANGES+=("$label ${old[$label]} → $value") ;;
+      *)           CHANGES+=("$label $value installed") ;;
+    esac
+  done <<<"$2"
+  if (( installed + upgraded )); then CHANGES+=("apt packages: $installed installed, $upgraded upgraded"); fi
+  (( ${#CHANGES[@]} > count ))
+}
+
 LOG="$HOME/.cache/provision.log"
 SPINNER_PID=""
 
@@ -216,9 +291,10 @@ stop_spinner() {
 # Each step runs in a subshell so one failure doesn't stop the rest. The full
 # output goes to $LOG, the screen only gets ok/note/warn (unless --verbose).
 run_step() {
-  local name="$1" start=$SECONDS rc log_from; shift
+  local name="$1" start=$SECONDS rc log_from before key="${2%_install}"; shift
   STEP=$((STEP+1))
   rule "$name" "$STEP/$STEPS"
+  before="$(state_of "$key")"
   # not `( ... ) || rc=$?`: bash ignores set -e inside anything on the left of ||
   set +e
   if (( VERBOSE )); then
@@ -243,6 +319,7 @@ run_step() {
   else
     note "took $(duration $((SECONDS - start)))"
   fi
+  if ! add_changes "$before" "$(state_of "$key")" && (( rc == 0 )); then UNCHANGED=$((UNCHANGED+1)); fi
 }
 
 # Replace our marked block in a file. Everything outside the markers is left alone.
@@ -954,6 +1031,13 @@ else
   if (( STEPS == 1 )); then ok "Finished in $INSTALL_TIME."
   else ok "All $STEPS steps finished in $INSTALL_TIME."
   fi
+fi
+if (( ${#CHANGES[@]} )); then
+  printf '\n  What changed:\n'
+  printf '    %s\n' "${CHANGES[@]}"
+  if (( UNCHANGED )); then note "no change in $UNCHANGED of $STEPS steps"; fi
+elif (( ! ${#FAILED_STEPS[@]} )); then
+  note "Nothing changed, it was all up to date."
 fi
 if (( NEEDS_RESTART )); then
   echo

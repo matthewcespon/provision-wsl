@@ -65,6 +65,8 @@ Each line is PASS, WARN or FAIL with a hint on how to fix it.
 To see your containers, run `lazydocker`: logs, restart, and `E` for a shell
 inside one. `q` quits.
 
+At the end it lists what changed, like new tools and version updates.
+
 You can run `provision.sh` again any time. Anything already installed gets
 skipped or updated, and if a step fails (usually a network blip), the other
 steps still run. Running it again usually fixes the failed step, or run only
