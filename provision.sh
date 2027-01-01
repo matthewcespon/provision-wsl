@@ -190,7 +190,8 @@ for t in "${BASE[@]}" "${ALL_TOOLS[@]}"; do if step_on "$t"; then STEPS=$((STEPS
 # before and after for the summary. Files give a checksum, starting with #.
 file_state() { if [[ -f "$1" ]]; then printf '%s\t#%s\n' "$(tilde "$1")" "$(cksum < "$1")"; fi; }
 cmd_state() {  # cmd_state "label" command version-args...
-  if have "$2"; then printf '%s\t%s\n' "$1" "$(version_of "${@:2}")"; fi
+  local version; version="$(version_of "${@:2}")"
+  if have "$2" && [[ -n "$version" ]]; then printf '%s\t%s\n' "$1" "$version"; fi
 }
 systemd_state() { file_state /etc/wsl.conf; }
 apt_state() {
