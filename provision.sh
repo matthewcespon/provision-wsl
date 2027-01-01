@@ -361,7 +361,12 @@ run_installer() {
 }
 
 # gh_latest_tag derailed/k9s -> v0.50.1
-gh_latest_tag() { fetch "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name; }
+# (follows the releases/latest link, because the API allows 60 requests an hour per IP)
+gh_latest_tag() {
+  local url; url="$(fetch -I -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest")"
+  [[ "$url" == */tag/* ]] || { warn "couldn't find the latest release of $1"; return 1; }
+  echo "${url##*/}"
+}
 
 # ===========================================================================
 # Base: always set up
