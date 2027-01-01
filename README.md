@@ -28,10 +28,11 @@ Code connected to Linux.
 
 ### Ubuntu side
 
-Open Ubuntu, create your user, then go to this folder and run:
+Open Ubuntu, create your user, then paste this. It downloads the repo to
+`~/code/provision-wsl` and starts the script:
 
 ```bash
-bash provision.sh
+git clone https://github.com/matthewcespon/provision-wsl.git ~/code/provision-wsl && bash ~/code/provision-wsl/provision.sh
 ```
 
 It asks a few things up front:
@@ -66,6 +67,12 @@ To see your containers, run `lazydocker`: logs, restart, and `E` for a shell
 inside one. `q` quits.
 
 At the end it lists what changed, like new tools and version updates.
+
+To update later:
+
+```bash
+cd ~/code/provision-wsl && git pull && bash provision.sh
+```
 
 You can run `provision.sh` again any time. Anything already installed gets
 skipped or updated, and if a step fails (usually a network blip), the other
